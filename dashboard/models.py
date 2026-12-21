@@ -741,19 +741,20 @@ class DBManager:
     # ====================================================================
     @staticmethod
     def record_sso_master_session(session_id: str, username: str, ip_address: str = None, user_agent: str = None):
-        """Ghi nhận hoặc làm mới phiên SSO Master trung tâm."""
+        """Ghi nhận phiên SSO Master trung tâm mới (reset created_at & last_activity)."""
         if not session_id or not username:
             return False
         conn = get_db_connection()
         try:
             with conn.cursor() as cursor:
                 cursor.execute("""
-                    INSERT INTO sso_sessions (session_id, username, ip_address, user_agent, is_active, last_activity)
-                    VALUES (%s, %s, %s, %s, 1, NOW())
+                    INSERT INTO sso_sessions (session_id, username, ip_address, user_agent, created_at, is_active, logged_out_at, last_activity)
+                    VALUES (%s, %s, %s, %s, NOW(), 1, NULL, NOW())
                     ON DUPLICATE KEY UPDATE 
                         username = VALUES(username),
                         ip_address = VALUES(ip_address),
                         user_agent = VALUES(user_agent),
+                        created_at = NOW(),
                         is_active = 1,
                         logged_out_at = NULL,
                         last_activity = NOW()
@@ -764,19 +765,66 @@ class DBManager:
             conn.close()
 
     @staticmethod
-    def get_sso_master_session(session_id: str):
-        """Lấy thông tin phiên Master từ DB nếu còn hiệu lực (is_active=1 và logged_out_at IS NULL)."""
+    def _expire_sso_session_by_id(cursor, session_id: str):
+        """Đánh dấu hết hạn phiên Master và toàn bộ phiên Client liên kết."""
+        cursor.execute("""
+            UPDATE sso_sessions 
+            SET is_active = 0, logged_out_at = NOW() 
+            WHERE session_id = %s AND is_active = 1
+        """, (session_id,))
+        cursor.execute("""
+            UPDATE sso_client_sessions 
+            SET is_active = 0, revoked_at = NOW() 
+            WHERE session_id = %s AND is_active = 1
+        """, (session_id,))
+
+    @staticmethod
+    def get_sso_master_session(session_id: str, idle_timeout_seconds: int = None, absolute_timeout_seconds: int = None):
+        """Lấy thông tin phiên Master từ DB nếu còn hiệu lực (chưa thu hồi và chưa hết timeout)."""
         if not session_id:
             return None
+        idle_limit = idle_timeout_seconds if idle_timeout_seconds is not None else Config.SESSION_IDLE_TIMEOUT_SECONDS
+        abs_limit = absolute_timeout_seconds if absolute_timeout_seconds is not None else Config.SESSION_ABSOLUTE_TIMEOUT_SECONDS
         conn = get_db_connection()
         try:
             with conn.cursor() as cursor:
                 cursor.execute("""
-                    SELECT session_id, username, ip_address, user_agent, is_active, logged_out_at
+                    SELECT session_id, username, ip_address, user_agent, is_active, logged_out_at,
+                           created_at, last_activity,
+                           TIMESTAMPDIFF(SECOND, last_activity, NOW()) AS idle_seconds,
+                           TIMESTAMPDIFF(SECOND, created_at, NOW()) AS age_seconds
                     FROM sso_sessions 
                     WHERE session_id = %s AND is_active = 1 AND logged_out_at IS NULL
                 """, (session_id,))
-                return cursor.fetchone()
+                row = cursor.fetchone()
+                if not row:
+                    return None
+                idle_sec = row.get('idle_seconds')
+                age_sec = row.get('age_seconds')
+                if (idle_limit > 0 and idle_sec is not None and idle_sec > idle_limit) or \
+                   (abs_limit > 0 and age_sec is not None and age_sec > abs_limit):
+                    DBManager._expire_sso_session_by_id(cursor, session_id)
+                    conn.commit()
+                    return None
+                return row
+        finally:
+            conn.close()
+
+    @staticmethod
+    def touch_sso_master_session(session_id: str) -> bool:
+        """Cập nhật last_activity cho phiên SSO Master đang hoạt động."""
+        if not session_id:
+            return False
+        conn = get_db_connection()
+        try:
+            with conn.cursor() as cursor:
+                cursor.execute("""
+                    UPDATE sso_sessions
+                    SET last_activity = NOW()
+                    WHERE session_id = %s AND is_active = 1 AND logged_out_at IS NULL
+                """, (session_id,))
+                conn.commit()
+                return cursor.rowcount > 0
         finally:
             conn.close()
 
@@ -789,8 +837,8 @@ class DBManager:
         try:
             with conn.cursor() as cursor:
                 cursor.execute("""
-                    INSERT INTO sso_sessions (session_id, username, is_active, last_activity)
-                    VALUES (%s, %s, 1, NOW())
+                    INSERT INTO sso_sessions (session_id, username, created_at, is_active, last_activity)
+                    VALUES (%s, %s, NOW(), 1, NOW())
                     ON DUPLICATE KEY UPDATE is_active = 1, last_activity = NOW()
                 """, (session_id, username))
                 
@@ -823,23 +871,36 @@ class DBManager:
             conn.close()
 
     @staticmethod
-    def is_sso_session_valid(session_id: str = None, client_id: str = None, jti: str = None) -> bool:
+    def is_sso_session_valid(session_id: str = None, client_id: str = None, jti: str = None,
+                             idle_timeout_seconds: int = None, absolute_timeout_seconds: int = None) -> bool:
         """
-        Kiểm tra tính hợp lệ của phiên làm việc (Chống Session Replay Attack).
-        Nếu phiên Master hoặc Client đã bị hủy qua Single Logout -> Trả về False.
+        Kiểm tra tính hợp lệ của phiên làm việc (Chống Session Replay Attack & Timeout).
+        Nếu phiên Master hoặc Client đã bị hủy qua Single Logout hoặc hết hạn -> Trả về False.
         """
         if not session_id and not jti:
             return False
+        idle_limit = idle_timeout_seconds if idle_timeout_seconds is not None else Config.SESSION_IDLE_TIMEOUT_SECONDS
+        abs_limit = absolute_timeout_seconds if absolute_timeout_seconds is not None else Config.SESSION_ABSOLUTE_TIMEOUT_SECONDS
         conn = get_db_connection()
         try:
             with conn.cursor() as cursor:
-                # 1. Kiểm tra trạng thái master session nếu có session_id
+                # 1. Kiểm tra trạng thái và timeout của master session nếu có session_id
                 if session_id:
                     cursor.execute("""
-                        SELECT is_active, logged_out_at FROM sso_sessions WHERE session_id = %s
+                        SELECT is_active, logged_out_at,
+                               TIMESTAMPDIFF(SECOND, last_activity, NOW()) AS idle_seconds,
+                               TIMESTAMPDIFF(SECOND, created_at, NOW()) AS age_seconds
+                        FROM sso_sessions WHERE session_id = %s
                     """, (session_id,))
                     m_row = cursor.fetchone()
                     if not m_row or m_row.get('is_active') != 1 or m_row.get('logged_out_at') is not None:
+                        return False
+                    idle_sec = m_row.get('idle_seconds')
+                    age_sec = m_row.get('age_seconds')
+                    if (idle_limit > 0 and idle_sec is not None and idle_sec > idle_limit) or \
+                       (abs_limit > 0 and age_sec is not None and age_sec > abs_limit):
+                        DBManager._expire_sso_session_by_id(cursor, session_id)
+                        conn.commit()
                         return False
                 
                 # 2. Nếu có client_id và session_id, kiểm tra client session tương ứng
@@ -853,10 +914,13 @@ class DBManager:
                     if c_row and (c_row.get('is_active') != 1 or c_row.get('revoked_at') is not None):
                         return False
                 
-                # 3. Nếu có jti của token, kiểm tra xem token jti và master session liên quan có bị thu hồi không
+                # 3. Nếu có jti của token, kiểm tra xem token jti và master session liên quan có bị thu hồi hoặc hết hạn không
                 if jti:
                     cursor.execute("""
-                        SELECT cs.is_active, cs.revoked_at, s.is_active as master_active, s.logged_out_at
+                        SELECT cs.session_id, cs.is_active, cs.revoked_at,
+                               s.is_active as master_active, s.logged_out_at,
+                               TIMESTAMPDIFF(SECOND, s.last_activity, NOW()) AS idle_seconds,
+                               TIMESTAMPDIFF(SECOND, s.created_at, NOW()) AS age_seconds
                         FROM sso_client_sessions cs
                         LEFT JOIN sso_sessions s ON cs.session_id = s.session_id
                         WHERE cs.access_token_jti = %s
@@ -868,39 +932,36 @@ class DBManager:
                             return False
                         if j_row.get('master_active') == 0 or j_row.get('logged_out_at') is not None:
                             return False
+                        idle_sec = j_row.get('idle_seconds')
+                        age_sec = j_row.get('age_seconds')
+                        if (idle_limit > 0 and idle_sec is not None and idle_sec > idle_limit) or \
+                           (abs_limit > 0 and age_sec is not None and age_sec > abs_limit):
+                            if j_row.get('session_id'):
+                                DBManager._expire_sso_session_by_id(cursor, j_row['session_id'])
+                                conn.commit()
+                            return False
 
                 return True
         finally:
             conn.close()
 
     @staticmethod
-    def terminate_sso_single_logout(session_id: str = None, username: str = None) -> int:
+    def terminate_sso_single_logout(session_id: str = None, username: str = None, revoke_all: bool = False) -> int:
         """
         Thực hiện Single Logout (SLO):
-        Hủy toàn bộ phiên Master và tất cả các phiên Client liên kết.
+        - Mặc định khi có session_id (và revoke_all=False): hủy phiên Master và Client của phiên đó.
+        - Khi revoke_all=True hoặc chỉ có username: hủy TẤT CẢ các phiên Master & Client của user.
         Trả về số lượng ứng dụng đã được thu hồi phiên.
         """
         conn = get_db_connection()
         revoked_count = 0
         try:
             with conn.cursor() as cursor:
-                if session_id:
+                if (revoke_all or not session_id) and username:
                     cursor.execute("""
                         UPDATE sso_sessions 
                         SET is_active = 0, logged_out_at = NOW() 
-                        WHERE session_id = %s
-                    """, (session_id,))
-                    cursor.execute("""
-                        UPDATE sso_client_sessions 
-                        SET is_active = 0, revoked_at = NOW() 
-                        WHERE session_id = %s AND is_active = 1
-                    """, (session_id,))
-                    revoked_count = cursor.rowcount
-                elif username:
-                    cursor.execute("""
-                        UPDATE sso_sessions 
-                        SET is_active = 0, logged_out_at = NOW() 
-                        WHERE username = %s
+                        WHERE username = %s AND is_active = 1
                     """, (username,))
                     cursor.execute("""
                         UPDATE sso_client_sessions 
@@ -908,8 +969,51 @@ class DBManager:
                         WHERE username = %s AND is_active = 1
                     """, (username,))
                     revoked_count = cursor.rowcount
+                elif session_id:
+                    cursor.execute("""
+                        UPDATE sso_sessions 
+                        SET is_active = 0, logged_out_at = NOW() 
+                        WHERE session_id = %s AND is_active = 1
+                    """, (session_id,))
+                    cursor.execute("""
+                        UPDATE sso_client_sessions 
+                        SET is_active = 0, revoked_at = NOW() 
+                        WHERE session_id = %s AND is_active = 1
+                    """, (session_id,))
+                    revoked_count = cursor.rowcount
                 conn.commit()
                 return revoked_count
+        finally:
+            conn.close()
+
+    @staticmethod
+    def cleanup_expired_sso_sessions(idle_timeout_seconds: int = None, absolute_timeout_seconds: int = None) -> int:
+        """Thu hồi các phiên SSO đã quá hạn idle timeout hoặc absolute timeout."""
+        idle_limit = idle_timeout_seconds if idle_timeout_seconds is not None else Config.SESSION_IDLE_TIMEOUT_SECONDS
+        abs_limit = absolute_timeout_seconds if absolute_timeout_seconds is not None else Config.SESSION_ABSOLUTE_TIMEOUT_SECONDS
+        conn = get_db_connection()
+        try:
+            with conn.cursor() as cursor:
+                cursor.execute("""
+                    UPDATE sso_client_sessions cs
+                    JOIN sso_sessions s ON cs.session_id = s.session_id
+                    SET cs.is_active = 0, cs.revoked_at = NOW()
+                    WHERE cs.is_active = 1 AND s.is_active = 1 AND (
+                        TIMESTAMPDIFF(SECOND, s.last_activity, NOW()) > %s
+                        OR TIMESTAMPDIFF(SECOND, s.created_at, NOW()) > %s
+                    )
+                """, (idle_limit, abs_limit))
+                cursor.execute("""
+                    UPDATE sso_sessions
+                    SET is_active = 0, logged_out_at = NOW()
+                    WHERE is_active = 1 AND (
+                        TIMESTAMPDIFF(SECOND, last_activity, NOW()) > %s
+                        OR TIMESTAMPDIFF(SECOND, created_at, NOW()) > %s
+                    )
+                """, (idle_limit, abs_limit))
+                expired = cursor.rowcount
+                conn.commit()
+                return expired
         finally:
             conn.close()
 

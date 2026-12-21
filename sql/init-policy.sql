@@ -320,7 +320,9 @@ VALUES
 ('elibrary', 'Thư viện Số & Học liệu PTIT (E-Library)', 'sec_lib_8832', 'http://lib.ptit.edu.vn/sso/callback', 'Cổng tra cứu tài liệu học tập, giáo trình chuyên ngành ATTT', 'fa-solid fa-book-bookmark'),
 ('vpn_portal', 'Cổng Truy cập Từ xa (Zero-Trust VPN Gateway)', 'sec_vpn_7743', 'http://vpn.ptit.edu.vn/sso/callback', 'Cổng kết nối bảo mật VPN IPSec/SSL dành cho giảng viên và quản trị viên', 'fa-solid fa-shield-halved'),
 ('webmail', 'Hệ thống Thư điện tử Sinh viên & Cán bộ (Webmail)', 'sec_mail_6654', 'http://mail.ptit.edu.vn/sso/callback', 'Dịch vụ Email cộng tác nội bộ trường @ptit.edu.vn', 'fa-solid fa-envelope'),
-('nac_admin', 'Bảng điều khiển Quản trị mạng Trung tâm (NAC Console)', 'sec_nac_5565', 'http://localhost:5000/sso/callback', 'Trung tâm điều khiển NAC, RADIUS AAA và OpenLDAP', 'fa-solid fa-network-wired')
+('nac_admin', 'Bảng điều khiển Quản trị mạng Trung tâm (NAC Console)', 'sec_nac_5565', 'http://localhost:5000/sso/callback', 'Trung tâm điều khiển NAC, RADIUS AAA và OpenLDAP', 'fa-solid fa-network-wired'),
+('toolnest', 'ToolNest — Nền tảng Công cụ Trực tuyến', 'sec_toolnest_2026_ptit', 'http://localhost:5001/api/auth/sso/callback', 'Nền tảng công cụ trực tuyến xử lý PDF, ảnh, văn bản và tệp trên trình duyệt', 'fa-solid fa-cube'),
+('room_rental', 'Chợ Khá — Cổng Thuê Phòng Trọ An Toàn', 'sec_roomrental_2026_ptit', 'https://localhost:8443/api/auth/sso/callback', 'Hệ thống tìm kiếm, đăng tin và quản lý thuê phòng trọ bảo mật (Spring Boot + HTTPS)', 'fa-solid fa-key')
 ON DUPLICATE KEY UPDATE client_name=VALUES(client_name);
 
 -- ====================================================================

@@ -1,5 +1,7 @@
 import os
 import secrets
+import hashlib
+import threading
 import urllib.parse
 import time
 from functools import wraps
@@ -74,146 +76,330 @@ def validate_password_policy(password: str) -> tuple:
     return True, ""
 
 # ====================================================================
-# MULTI-TAB SESSION ISOLATION (HỖ TRỢ ĐĂNG NHẬP NHIỀU USER TRÊN CÁC TAB KHÁC NHAU)
+# SECURE COOKIE-ONLY SERVER-SIDE SESSION (HTTPONLY, NO URL SID, TIMEOUT & REVOCATION)
 # ====================================================================
-class TabSession(dict, SessionMixin):
-    def __init__(self, sid, *args, **kwargs):
+class ServerSession(dict, SessionMixin):
+    def __init__(self, sid, *args, is_new=False, **kwargs):
         super().__init__(*args, **kwargs)
         self.sid = sid
+        self.is_new = is_new
         self.modified = False
+        self._clear_cookie = False
+        self.created_at = time.time()
+        self.last_activity = self.created_at
+        self.last_db_touch = 0.0
 
-class TabSessionInterface(SessionInterface):
-    """Lưu trữ session kết hợp Tab Session ID (sid) và Cookie dự phòng."""
+    def __setitem__(self, key, value):
+        self.modified = True
+        super().__setitem__(key, value)
+
+    def __delitem__(self, key):
+        self.modified = True
+        super().__delitem__(key)
+
+    def pop(self, key, default=None):
+        if key in self:
+            self.modified = True
+        return super().pop(key, default)
+
+    def clear(self):
+        self.modified = True
+        super().clear()
+
+
+class SecureCookieSessionInterface(SessionInterface):
+    """
+    Quản lý phiên phía máy chủ CHỈ dùng Cookie HttpOnly (không nhận sid từ URL/form/Referer).
+    Hỗ trợ:
+    - Sinh mã phiên CSPRNG 256-bit (secrets.token_urlsafe(32))
+    - Tái sinh mã phiên khi đăng nhập / xác thực MFA (chống Session Fixation)
+    - Idle Timeout & Absolute Timeout + tự động dọn rác RAM/DB
+    - Thu hồi phiên tức thì theo session_id hoặc username
+    """
     def __init__(self):
         self.store = {}
+        self._lock = threading.RLock()
+        self._last_cleanup = time.time()
 
-    def _extract_sid(self, request):
-        sid = request.args.get('sid') or request.form.get('sid') or getattr(g, 'sid', None)
-        if not sid and request.referrer:
-            try:
-                parsed_ref = urllib.parse.urlparse(request.referrer)
-                qs = urllib.parse.parse_qs(parsed_ref.query)
-                if 'sid' in qs and qs['sid']:
-                    sid = qs['sid'][0]
-            except Exception:
-                pass
-        if not sid:
-            # Fallback sang Cookie nac_session_sid
-            sid = request.cookies.get('nac_session_sid')
-        if sid and isinstance(sid, str):
-            sid = sid.split('?')[0].split('&')[0].strip()
-        return sid
+    @staticmethod
+    def _new_sid() -> str:
+        return secrets.token_urlsafe(32)
 
-    def open_session(self, app, request):
-        sid = self._extract_sid(request)
-        if not sid:
-            sid = secrets.token_hex(6)
-            s = TabSession(sid)
-            self.store[sid] = s
-            return s
-        if sid not in self.store:
-            s = TabSession(sid)
-            # Khôi phục phiên từ MariaDB sso_sessions nếu server/container vừa restart
-            try:
-                master_rec = DBManager.get_sso_master_session(sid)
-                if master_rec and master_rec.get('username'):
-                    u = master_rec['username']
-                    s['logged_in'] = True
-                    s['username'] = u
-                    if u in ADMIN_USERS:
-                        s['role'] = ADMIN_USERS[u]['role']
-                        s['display_name'] = ADMIN_USERS[u]['name']
-                        s['group'] = 'quantri'
-                        s['vlan'] = '10'
-                        s['email'] = f"{u}@ptit.edu.vn"
-                    else:
-                        s['role'] = 'user'
-                        try:
-                            import ldap_client
-                            u_info = ldap_client.get_user_info(u)
-                        except Exception:
-                            u_info = None
-                        if u_info:
-                            s['display_name'] = u_info.get('cn') or u
-                            s['group'] = u_info.get('group', 'sinhvien')
-                            s['vlan'] = u_info.get('vlan', '20')
-                            s['email'] = u_info.get('mail', f"{u}@ptit.edu.vn")
-                        else:
-                            s['display_name'] = u
-                            s['group'] = 'sinhvien'
-                            s['vlan'] = '20'
-                            s['email'] = f"{u}@ptit.edu.vn"
-            except Exception:
-                pass
-            self.store[sid] = s
-        return self.store[sid]
+    @staticmethod
+    def is_expired(s) -> bool:
+        now = time.time()
+        idle_limit = Config.SESSION_IDLE_TIMEOUT_SECONDS
+        abs_limit = Config.SESSION_ABSOLUTE_TIMEOUT_SECONDS
+        created_at = getattr(s, 'created_at', now)
+        last_activity = getattr(s, 'last_activity', now)
+        if idle_limit > 0 and (now - last_activity) > idle_limit:
+            return True
+        if abs_limit > 0 and (now - created_at) > abs_limit:
+            return True
+        return False
 
-    def save_session(self, app, session, response):
-        if hasattr(session, 'sid'):
-            self.store[session.sid] = session
-            if session.get('logged_in'):
-                response.set_cookie(
-                    'nac_session_sid',
-                    session.sid,
-                    path='/',
-                    httponly=True,
-                    samesite='Lax'
-                )
-
-app.session_interface = TabSessionInterface()
-
-@app.before_request
-def handle_tab_session():
-    # Bỏ qua các file tĩnh và icon
-    if request.endpoint == 'static' or request.path.startswith('/static') or request.path == '/favicon.ico':
-        return
-
-    sid = request.args.get('sid') or request.form.get('sid')
-    if not sid and request.referrer:
+    def _cleanup_expired_in_memory(self):
+        now = time.time()
+        if (now - self._last_cleanup) < 60:
+            return
+        self._last_cleanup = now
+        with self._lock:
+            expired_sids = [sid for sid, s in self.store.items() if self.is_expired(s)]
+            for sid in expired_sids:
+                self.store.pop(sid, None)
         try:
-            parsed_ref = urllib.parse.urlparse(request.referrer)
-            qs = urllib.parse.parse_qs(parsed_ref.query)
-            if 'sid' in qs and qs['sid']:
-                sid = qs['sid'][0]
+            DBManager.cleanup_expired_sso_sessions(
+                idle_timeout_seconds=Config.SESSION_IDLE_TIMEOUT_SECONDS,
+                absolute_timeout_seconds=Config.SESSION_ABSOLUTE_TIMEOUT_SECONDS
+            )
         except Exception:
             pass
 
-    if not sid:
-        cookie_sid = request.cookies.get('nac_session_sid')
-        if cookie_sid:
-            sid = cookie_sid
+    def evict_session(self, sid: str):
+        if not sid:
+            return
+        with self._lock:
+            self.store.pop(sid, None)
 
-    if sid and isinstance(sid, str):
-        sid = sid.split('?')[0].split('&')[0].strip()
+    def evict_user_sessions(self, username: str) -> int:
+        if not username:
+            return 0
+        removed = 0
+        with self._lock:
+            to_remove = [
+                sid for sid, s in self.store.items()
+                if s.get('username') == username or s.get('mfa_username') == username
+            ]
+            for sid in to_remove:
+                s = self.store.pop(sid, None)
+                if s is not None:
+                    s.clear()
+                    s._clear_cookie = True
+                    removed += 1
+        return removed
 
-    if not sid:
-        # Không có sid và không có cookie -> tạo sid mới
-        if request.method == 'GET':
-            new_sid = secrets.token_hex(6)
-            args = request.args.to_dict()
-            args['sid'] = new_sid
-            query_str = urllib.parse.urlencode(args)
-            return redirect(f"{request.path}?{query_str}")
-        else:
-            g.sid = getattr(session, 'sid', None) or secrets.token_hex(6)
+    def regenerate(self, s: ServerSession) -> str:
+        """Tái sinh mã phiên mới khi nâng mức xác thực (Login / MFA) chống Session Fixation."""
+        old_sid = getattr(s, 'sid', None)
+        with self._lock:
+            if old_sid and old_sid in self.store:
+                self.store.pop(old_sid, None)
+            new_sid = self._new_sid()
+            s.sid = new_sid
+            s.is_new = True
+            s.modified = True
+            s._clear_cookie = False
+            now = time.time()
+            s.created_at = now
+            s.last_activity = now
+            s.last_db_touch = now
+            self.store[new_sid] = s
+        if old_sid and old_sid != new_sid:
+            try:
+                DBManager.terminate_sso_single_logout(session_id=old_sid)
+            except Exception:
+                pass
+        return new_sid
+
+    def open_session(self, app, request):
+        self._cleanup_expired_in_memory()
+        cookie_name = Config.SESSION_COOKIE_NAME
+        # CHỈ đọc session ID từ Cookie HttpOnly — tuyệt đối KHÔNG đọc từ query string, form hay Referer
+        sid = request.cookies.get(cookie_name)
+        if not sid or not isinstance(sid, str):
+            return ServerSession(self._new_sid(), is_new=True)
+
+        sid = sid.strip()
+        if len(sid) < 16 or len(sid) > 128:
+            s = ServerSession(self._new_sid(), is_new=True)
+            s._clear_cookie = True
+            return s
+
+        with self._lock:
+            s = self.store.get(sid)
+
+        if s is not None:
+            if self.is_expired(s):
+                self.evict_session(sid)
+                try:
+                    DBManager.terminate_sso_single_logout(session_id=sid)
+                except Exception:
+                    pass
+                fresh = ServerSession(self._new_sid(), is_new=True)
+                fresh._clear_cookie = True
+                return fresh
+            s.modified = False
+            s._clear_cookie = False
+            return s
+
+        # Không có trong RAM -> chỉ khôi phục nếu phiên vẫn hợp lệ & chưa hết hạn trong MariaDB (sau khi restart)
+        try:
+            master_rec = DBManager.get_sso_master_session(
+                sid,
+                idle_timeout_seconds=Config.SESSION_IDLE_TIMEOUT_SECONDS,
+                absolute_timeout_seconds=Config.SESSION_ABSOLUTE_TIMEOUT_SECONDS
+            )
+            if master_rec and master_rec.get('username'):
+                u = master_rec['username']
+                restored = ServerSession(sid, is_new=False)
+                restored['logged_in'] = True
+                restored['username'] = u
+                if u in ADMIN_USERS:
+                    restored['role'] = ADMIN_USERS[u]['role']
+                    restored['display_name'] = ADMIN_USERS[u]['name']
+                    restored['group'] = 'quantri'
+                    restored['vlan'] = '10'
+                    restored['email'] = f"{u}@ptit.edu.vn"
+                else:
+                    restored['role'] = 'user'
+                    try:
+                        u_info = ldap_client.get_user_info(u)
+                    except Exception:
+                        u_info = None
+                    if u_info:
+                        restored['display_name'] = u_info.get('cn') or u
+                        restored['group'] = u_info.get('group', 'sinhvien')
+                        restored['vlan'] = u_info.get('vlan', '20')
+                        restored['email'] = u_info.get('mail', f"{u}@ptit.edu.vn")
+                    else:
+                        restored['display_name'] = u
+                        restored['group'] = 'sinhvien'
+                        restored['vlan'] = '20'
+                        restored['email'] = f"{u}@ptit.edu.vn"
+                now = time.time()
+                age_sec = master_rec.get('age_seconds') or 0
+                idle_sec = master_rec.get('idle_seconds') or 0
+                restored.created_at = now - max(0, age_sec)
+                restored.last_activity = now - max(0, idle_sec)
+                restored.last_db_touch = restored.last_activity
+                restored.modified = False
+                with self._lock:
+                    self.store[sid] = restored
+                return restored
+        except Exception:
+            pass
+
+        # Cookie cũ không tồn tại / đã bị thu hồi / đã hết hạn -> xóa cookie
+        fresh = ServerSession(self._new_sid(), is_new=True)
+        fresh._clear_cookie = True
+        return fresh
+
+    def save_session(self, app, session, response):
+        cookie_name = Config.SESSION_COOKIE_NAME
+        is_secure = Config.SESSION_COOKIE_SECURE or request.is_secure
+        samesite = Config.SESSION_COOKIE_SAMESITE or 'Lax'
+
+        if not hasattr(session, 'sid'):
             return
 
-    # Nếu request GET không có sid trên URL nhưng đã có sid từ cookie, redirect nhẹ kèm ?sid=
-    if request.method == 'GET' and 'sid' not in request.args:
-        args = request.args.to_dict()
-        args['sid'] = sid
-        query_str = urllib.parse.urlencode(args)
-        return redirect(f"{request.path}?{query_str}")
+        if getattr(session, '_clear_cookie', False):
+            self.evict_session(session.sid)
+            response.delete_cookie(
+                cookie_name,
+                path='/',
+                httponly=True,
+                samesite=samesite,
+                secure=is_secure
+            )
+            return
 
-    g.sid = sid
+        # Không tạo bản ghi RAM hoặc set cookie cho khách ẩn danh chưa đăng nhập / chưa có dữ liệu phiên
+        if not session:
+            if not getattr(session, 'is_new', True):
+                self.evict_session(session.sid)
+                response.delete_cookie(
+                    cookie_name,
+                    path='/',
+                    httponly=True,
+                    samesite=samesite,
+                    secure=is_secure
+                )
+            return
 
-@app.url_defaults
-def add_sid_to_urls(endpoint, values):
-    """Tự động đính kèm sid vào mọi link url_for() sinh ra trong template."""
-    if endpoint == 'static':
-        return
-    if 'sid' not in values and hasattr(g, 'sid') and g.sid:
-        values['sid'] = g.sid
+        with self._lock:
+            self.store[session.sid] = session
+
+        if session.modified or session.get('logged_in') or session.get('mfa_pending'):
+            response.set_cookie(
+                cookie_name,
+                session.sid,
+                path='/',
+                httponly=True,
+                samesite=samesite,
+                secure=is_secure,
+                max_age=Config.SESSION_ABSOLUTE_TIMEOUT_SECONDS
+            )
+
+
+app.session_interface = SecureCookieSessionInterface()
+
+
+def _invalidate_current_session():
+    """Hủy phiên hiện tại trong RAM và đánh dấu xóa Cookie HttpOnly."""
+    current_sid = getattr(session, 'sid', None)
+    if current_sid:
+        app.session_interface.evict_session(current_sid)
+    session.clear()
+    session._clear_cookie = True
+
+
+def _is_authenticated_session_active(require_db: bool = True) -> bool:
+    """
+    Xác thực phiên hiện tại còn sống:
+    - Có cờ logged_in và username
+    - Chưa vượt idle/absolute timeout
+    - (Khi require_db=True) vẫn còn hợp lệ trong MariaDB (chưa bị SLO / quarantine / reset password / delete)
+    """
+    if not session.get('logged_in') or not session.get('username'):
+        return False
+
+    if app.session_interface.is_expired(session):
+        current_sid = getattr(session, 'sid', None)
+        if current_sid:
+            try:
+                DBManager.terminate_sso_single_logout(session_id=current_sid)
+            except Exception:
+                pass
+        _invalidate_current_session()
+        return False
+
+    if require_db:
+        current_sid = getattr(session, 'sid', None)
+        if not current_sid or not DBManager.is_sso_session_valid(
+            session_id=current_sid,
+            idle_timeout_seconds=Config.SESSION_IDLE_TIMEOUT_SECONDS,
+            absolute_timeout_seconds=Config.SESSION_ABSOLUTE_TIMEOUT_SECONDS
+        ):
+            _invalidate_current_session()
+            return False
+
+    now = time.time()
+    session.last_activity = now
+    if (now - getattr(session, 'last_db_touch', 0.0)) >= Config.SESSION_TOUCH_INTERVAL_SECONDS:
+        try:
+            DBManager.touch_sso_master_session(session.sid)
+            session.last_db_touch = now
+        except Exception:
+            pass
+    return True
+
+
+def _session_fingerprint(sid: str) -> str:
+    """Sinh mã định danh rút gọn 1 chiều để hiển thị UI (không bao giờ lộ cookie sid thật)."""
+    if not sid:
+        return ''
+    return hashlib.sha256(sid.encode('utf-8')).hexdigest()[:10].upper()
+
+
+@app.after_request
+def add_security_headers(response):
+    response.headers.setdefault('X-Content-Type-Options', 'nosniff')
+    response.headers.setdefault('X-Frame-Options', 'SAMEORIGIN')
+    response.headers.setdefault('Referrer-Policy', 'strict-origin-when-cross-origin')
+    if session.get('logged_in') and response.mimetype == 'text/html':
+        response.headers['Cache-Control'] = 'no-store, no-cache, must-revalidate, private'
+        response.headers['Pragma'] = 'no-cache'
+    return response
 
 ldap_client = LDAPClient()
 
@@ -237,10 +423,15 @@ def resolve_user_group(username: str) -> str:
 def login_required(f):
     @wraps(f)
     def decorated_function(*args, **kwargs):
-        if 'logged_in' not in session:
+        if not session.get('logged_in'):
             if request.path.startswith('/api/'):
                 return jsonify({'status': 'error', 'message': 'Unauthorized'}), 401
             flash('Vui lòng đăng nhập để tiếp tục truy cập.', 'warning')
+            return redirect(url_for('login', next=request.url))
+        if not _is_authenticated_session_active(require_db=True):
+            if request.path.startswith('/api/'):
+                return jsonify({'status': 'error', 'message': 'Session revoked or expired'}), 401
+            flash('Phiên làm việc đã hết hạn hoặc bị thu hồi. Vui lòng đăng nhập lại.', 'warning')
             return redirect(url_for('login', next=request.url))
         return f(*args, **kwargs)
     return decorated_function
@@ -272,39 +463,30 @@ def staff_required(f):
 @app.context_processor
 def inject_global_data():
     return {
-        'sid': getattr(g, 'sid', ''),
         'current_user': session.get('username', ''),
         'current_role': session.get('role', ''),
         'active_alerts': detector_instance.recent_alerts
     }
 
 # ==========================================================
-# AUTHENTICATION & MULTI-TAB ROUTES
+# AUTHENTICATION ROUTES
 # ==========================================================
-@app.route('/new-tab')
-def new_tab():
-    """Tạo một phiên tab mới với Session ID độc lập và mở trang đăng nhập."""
-    new_sid = secrets.token_hex(6)
-    return redirect(url_for('login', sid=new_sid))
-
 @app.route('/register', methods=['GET', 'POST'])
 def register():
     """Tự đăng ký tài khoản người dùng mới (Self-Registration) trực tuyến."""
-    if session.get('logged_in'):
+    if session.get('logged_in') and _is_authenticated_session_active(require_db=True):
         if session.get('role') == 'user':
             return redirect(url_for('sso_portal'))
         return redirect(url_for('index'))
 
     client_ip = request.remote_addr or '127.0.0.1'
 
-    current_sid = getattr(g, 'sid', None) or request.args.get('sid') or ''
-
     # 1. Kiểm tra xem Địa chỉ IP có đang bị tạm chặn hay không
     ip_lock = DBManager.check_dashboard_ip_lock(client_ip)
     if ip_lock['is_blocked']:
         target_user = ip_lock.get('last_target_user') or "tài khoản vi phạm"
         flash(f'Địa chỉ IP của bạn ({client_ip}) đang bị tạm chặn do liên quan đến {target_user}. Không thể đăng ký tài khoản mới.', 'danger')
-        return redirect(url_for('login', sid=current_sid))
+        return redirect(url_for('login'))
 
     if request.method == 'POST':
         uid = request.form.get('uid', '').strip().lower()
@@ -317,48 +499,48 @@ def register():
         # 1. Kiểm tra trường bắt buộc
         if not uid or not cn or not mail or not password:
             flash('Vui lòng điền đầy đủ tất cả các trường thông tin bắt buộc.', 'warning')
-            return render_template('register.html', uid=uid, cn=cn, mail=mail, group=group, sid=current_sid)
+            return render_template('register.html', uid=uid, cn=cn, mail=mail, group=group)
 
         # 2. Kiểm tra định dạng UID (chữ thường, số, gạch dưới, 3-30 ký tự)
         if not re.match(r'^[a-z0-9_]{3,30}$', uid):
             flash('Tên đăng nhập không hợp lệ. Chỉ chấp nhận chữ cái thường, số và dấu gạch dưới (3 - 30 ký tự).', 'warning')
-            return render_template('register.html', uid=uid, cn=cn, mail=mail, group=group, sid=current_sid)
+            return render_template('register.html', uid=uid, cn=cn, mail=mail, group=group)
 
         # 3. Chặn các định danh đặc quyền / hệ thống
         RESERVED_USERNAMES = {'admin', 'auditor', 'root', 'administrator', 'system', 'radius', 'guest', 'quarantine', 'quantri'}
         if uid in RESERVED_USERNAMES or uid in ADMIN_USERS:
             flash(f'Tên đăng nhập "{uid}" là định danh quản trị/hệ thống dành riêng. Vui lòng chọn tên khác.', 'danger')
-            return render_template('register.html', uid=uid, cn=cn, mail=mail, group=group, sid=current_sid)
+            return render_template('register.html', uid=uid, cn=cn, mail=mail, group=group)
 
         # 4. Kiểm tra nhóm được phép tự đăng ký (chỉ sinhvien hoặc giangvien)
         ALLOWED_GROUPS = {'sinhvien', 'giangvien'}
         if group not in ALLOWED_GROUPS:
             flash('Nhóm người dùng không hợp lệ. Chỉ được phép đăng ký nhóm Sinh viên hoặc Giảng viên.', 'danger')
-            return render_template('register.html', uid=uid, cn=cn, mail=mail, group='sinhvien', sid=current_sid)
+            return render_template('register.html', uid=uid, cn=cn, mail=mail, group='sinhvien')
 
         # 5. Kiểm tra chính sách mật khẩu mạnh (Tối thiểu 12 ký tự, hoa, thường, số, ký tự đặc biệt)
         is_valid_pw, pw_err = validate_password_policy(password)
         if not is_valid_pw:
             flash(pw_err, 'warning')
-            return render_template('register.html', uid=uid, cn=cn, mail=mail, group=group, sid=current_sid)
+            return render_template('register.html', uid=uid, cn=cn, mail=mail, group=group)
 
         if password != confirm_password:
             flash('Mật khẩu xác nhận không khớp với mật khẩu đã nhập.', 'warning')
-            return render_template('register.html', uid=uid, cn=cn, mail=mail, group=group, sid=current_sid)
+            return render_template('register.html', uid=uid, cn=cn, mail=mail, group=group)
 
         # 6. Kiểm tra email
         if '@' not in mail or '.' not in mail:
             flash('Địa chỉ email không đúng định dạng.', 'warning')
-            return render_template('register.html', uid=uid, cn=cn, mail=mail, group=group, sid=current_sid)
+            return render_template('register.html', uid=uid, cn=cn, mail=mail, group=group)
 
         # 7. Kiểm tra trùng lặp tài khoản trên OpenLDAP
         try:
             if ldap_client.user_exists(uid):
                 flash(f'Tên đăng nhập "{uid}" đã tồn tại trong hệ thống. Vui lòng chọn tên đăng nhập khác.', 'warning')
-                return render_template('register.html', uid=uid, cn=cn, mail=mail, group=group, sid=current_sid)
+                return render_template('register.html', uid=uid, cn=cn, mail=mail, group=group)
         except Exception as e:
             flash(f'Lỗi kết nối máy chủ xác thực OpenLDAP: {e}', 'danger')
-            return render_template('register.html', uid=uid, cn=cn, mail=mail, group=group, sid=current_sid)
+            return render_template('register.html', uid=uid, cn=cn, mail=mail, group=group)
 
         # 8. Tạo tài khoản trên OpenLDAP & ghi log kiểm toán
         try:
@@ -377,12 +559,12 @@ def register():
             )
 
             flash(f'Chúc mừng bạn đã đăng ký tài khoản "{uid}" thành công! Vui lòng đăng nhập để bắt đầu sử dụng Cổng SSO.', 'success')
-            return redirect(url_for('login', sid=current_sid))
+            return redirect(url_for('login'))
         except Exception as e:
             flash(f'Lỗi khi tạo tài khoản trên OpenLDAP: {e}', 'danger')
-            return render_template('register.html', uid=uid, cn=cn, mail=mail, group=group, sid=current_sid)
+            return render_template('register.html', uid=uid, cn=cn, mail=mail, group=group)
 
-    return render_template('register.html', group='sinhvien', sid=current_sid)
+    return render_template('register.html', group='sinhvien')
 
 # Hộp thư gửi ra mô phỏng (hỗ trợ hiển thị trên PTIT Webmail và kiểm thử tự động)
 SIMULATED_OUTBOX = []
@@ -390,7 +572,6 @@ SIMULATED_OUTBOX = []
 @app.route('/forgot-password', methods=['GET', 'POST'])
 def forgot_password():
     """Yêu cầu khôi phục mật khẩu qua Email (Self-Service Password Reset)."""
-    current_sid = getattr(g, 'sid', None) or request.args.get('sid') or ''
     client_ip = request.remote_addr or '127.0.0.1'
 
     # 1. Kiểm tra xem Địa chỉ IP có đang bị tạm chặn hay không
@@ -398,13 +579,13 @@ def forgot_password():
     if ip_lock['is_blocked']:
         target_user = ip_lock.get('last_target_user') or "tài khoản vi phạm"
         flash(f'Địa chỉ IP của bạn ({client_ip}) đang bị tạm chặn do liên quan đến {target_user}. Vui lòng thử lại sau {ip_lock["minutes_left"]} phút!', 'danger')
-        return redirect(url_for('login', sid=current_sid))
+        return redirect(url_for('login'))
 
     if request.method == 'POST':
         identifier = request.form.get('identifier', '').strip()
         if not identifier:
             flash('Vui lòng nhập Tên đăng nhập hoặc Email trường @ptit.edu.vn.', 'warning')
-            return render_template('forgot_password.html', sid=current_sid)
+            return render_template('forgot_password.html')
 
         # 2. Tra cứu người dùng trong OpenLDAP
         user_info = ldap_client.get_user_by_email_or_uid(identifier)
@@ -412,7 +593,7 @@ def forgot_password():
         # Chống User Enumeration: Nếu không tìm thấy, vẫn báo thành công chung chung để bảo mật
         if not user_info:
             flash('Nếu tài khoản tồn tại trong hệ thống, hướng dẫn khôi phục mật khẩu đã được gửi đến email đăng ký của bạn.', 'info')
-            return render_template('forgot_password.html', sid=current_sid, email_sent=True, target_email=identifier)
+            return render_template('forgot_password.html', email_sent=True, target_email=identifier)
 
         username = user_info['uid']
         email = user_info.get('mail') or f"{username}@ptit.edu.vn"
@@ -430,7 +611,7 @@ def forgot_password():
         )
 
         # 5. Tạo đường dẫn liên kết xác thực khôi phục mật khẩu
-        reset_link = url_for('reset_password', token=raw_token, sid=current_sid, _external=True)
+        reset_link = url_for('reset_password', token=raw_token, _external=True)
 
         # 6. Gửi Email THỰC TẾ qua SMTP (nếu được cấu hình trong .env)
         sent_real, mail_msg = send_password_reset_email(
@@ -468,21 +649,20 @@ def forgot_password():
         else:
             flash(f'Liên kết đặt lại mật khẩu đã được tạo thành công cho {email}! (Chế độ mô phỏng Lab)', 'success')
 
-        return render_template('forgot_password.html', sid=current_sid, email_sent=True, target_email=email, demo_reset_link=reset_link, is_real_smtp=sent_real)
+        return render_template('forgot_password.html', email_sent=True, target_email=email, demo_reset_link=reset_link, is_real_smtp=sent_real)
 
-    return render_template('forgot_password.html', sid=current_sid, email_sent=False)
+    return render_template('forgot_password.html', email_sent=False)
 
 
 @app.route('/reset-password', methods=['GET', 'POST'])
 def reset_password():
     """Xác thực token nhận từ Email và cho phép đặt lại mật khẩu mới trên OpenLDAP."""
-    current_sid = getattr(g, 'sid', None) or request.args.get('sid') or ''
     client_ip = request.remote_addr or '127.0.0.1'
 
     raw_token = request.args.get('token') or request.form.get('token', '').strip()
     if not raw_token:
         flash('Mã xác thực token không hợp lệ hoặc bị thiếu.', 'danger')
-        return redirect(url_for('forgot_password', sid=current_sid))
+        return redirect(url_for('forgot_password'))
 
     # 1. Xác thực tính hợp lệ của Token
     token_status = DBManager.verify_password_reset_token(raw_token)
@@ -494,7 +674,7 @@ def reset_password():
             flash('Liên kết khôi phục đã hết hạn (quá 15 phút). Vui lòng gửi yêu cầu mới.', 'warning')
         else:
             flash('Mã xác thực token không hợp lệ hoặc không tồn tại trong hệ thống.', 'danger')
-        return redirect(url_for('forgot_password', sid=current_sid))
+        return redirect(url_for('forgot_password'))
 
     username = token_status['username']
     email = token_status['email']
@@ -506,44 +686,57 @@ def reset_password():
 
         if not new_password or not confirm_password:
             flash('Vui lòng nhập đầy đủ mật khẩu mới và xác nhận mật khẩu.', 'warning')
-            return render_template('reset_password.html', token=raw_token, username=username, email=email, sid=current_sid)
+            return render_template('reset_password.html', token=raw_token, username=username, email=email)
 
         if new_password != confirm_password:
             flash('Mật khẩu xác nhận không khớp với mật khẩu mới.', 'danger')
-            return render_template('reset_password.html', token=raw_token, username=username, email=email, sid=current_sid)
+            return render_template('reset_password.html', token=raw_token, username=username, email=email)
 
         # 2. Kiểm tra Chính sách mật khẩu mạnh
         is_strong, err_msg = validate_password_policy(new_password)
         if not is_strong:
             flash(err_msg, 'danger')
-            return render_template('reset_password.html', token=raw_token, username=username, email=email, sid=current_sid)
+            return render_template('reset_password.html', token=raw_token, username=username, email=email)
 
         # 3. Cập nhật mật khẩu mới trên OpenLDAP (mã hóa Salted SSHA)
         success = ldap_client.reset_user_password(username, new_password)
         if not success:
             flash('Không thể cập nhật mật khẩu mới trên OpenLDAP. Vui lòng liên hệ Quản trị viên.', 'danger')
-            return render_template('reset_password.html', token=raw_token, username=username, email=email, sid=current_sid)
+            return render_template('reset_password.html', token=raw_token, username=username, email=email)
 
         # 4. Đánh dấu Token đã sử dụng xong (ngăn chặn tấn công dùng lại - Replay Attack)
         DBManager.mark_password_reset_token_used(token_id)
 
-        # 5. Ghi nhận sự kiện đổi mật khẩu thành công vào Audit Log
+        # 5. Thu hồi toàn bộ phiên SSO & ứng dụng vệ tinh đang hoạt động của user này
+        revoked_count = DBManager.terminate_sso_single_logout(username=username, revoke_all=True)
+        app.session_interface.evict_user_sessions(username)
+
+        # 6. Ghi nhận sự kiện đổi mật khẩu thành công vào Audit Log
         DBManager.add_audit_log(
             actor=username,
             action="PASSWORD_RESET_SUCCESS",
             target=username,
             old_val="",
-            new_val=f"Đặt lại mật khẩu thành công qua email xác thực {email}",
+            new_val=f"Đặt lại mật khẩu thành công qua email xác thực {email}. Đã thu hồi {revoked_count} phiên cũ.",
             ip=client_ip
         )
 
-        flash('Chúc mừng! Bạn đã đặt lại mật khẩu thành công. Vui lòng đăng nhập bằng mật khẩu mới.', 'success')
-        return redirect(url_for('login', sid=current_sid))
+        flash(f'Chúc mừng! Bạn đã đặt lại mật khẩu thành công. Đã thu hồi toàn bộ phiên đăng nhập cũ ({revoked_count} phiên ứng dụng). Vui lòng đăng nhập lại bằng mật khẩu mới.', 'success')
+        resp = make_response(redirect(url_for('login')))
+        if session.get('username') == username:
+            _invalidate_current_session()
+        return resp
 
-    return render_template('reset_password.html', token=raw_token, username=username, email=email, sid=current_sid)
+    return render_template('reset_password.html', token=raw_token, username=username, email=email)
 
 @app.route('/login', methods=['GET', 'POST'])
 def login():
+    if request.method == 'GET' and session.get('logged_in'):
+        if _is_authenticated_session_active(require_db=True):
+            if session.get('role') == 'user':
+                return redirect(url_for('sso_portal'))
+            return redirect(url_for('index'))
+
     client_ip = request.remote_addr or '127.0.0.1'
 
     # 1. Kiểm tra xem Địa chỉ IP có đang bị tạm chặn hay không
@@ -643,6 +836,7 @@ def login():
                     flash(f'Tài khoản {username} đang bị tạm khóa xác thực MFA do nhập sai quá 3 lần. Vui lòng thử lại sau {lock_info["minutes_left"]} phút!', 'danger')
                     return redirect(url_for('login'))
 
+                app.session_interface.regenerate(session)
                 session['mfa_pending'] = True
                 session['mfa_username'] = username
                 session['mfa_role'] = user_role
@@ -654,7 +848,9 @@ def login():
                 flash('Mật khẩu hợp lệ! Vui lòng nhập mã xác thực OTP 6 số từ ứng dụng Authenticator (MFA Step 2).', 'info')
                 return redirect(url_for('mfa_verify'))
 
-            # Đăng nhập trực tiếp nếu chưa bật MFA
+            # Đăng nhập trực tiếp nếu chưa bật MFA -> tái sinh session ID chống Session Fixation
+            app.session_interface.regenerate(session)
+            session.clear()
             session['logged_in'] = True
             session['username'] = username
             session['role'] = user_role
@@ -789,14 +985,9 @@ def mfa_verify():
             email = session.get('mfa_email', f"{username}@ptit.edu.vn")
             next_url = session.get('mfa_next')
 
-            session.pop('mfa_pending', None)
-            session.pop('mfa_username', None)
-            session.pop('mfa_role', None)
-            session.pop('mfa_name', None)
-            session.pop('mfa_group', None)
-            session.pop('mfa_vlan', None)
-            session.pop('mfa_email', None)
-            session.pop('mfa_next', None)
+            # Tái sinh session ID mới khi hoàn tất MFA (chống Session Fixation)
+            app.session_interface.regenerate(session)
+            session.clear()
 
             session['logged_in'] = True
             session['username'] = username
@@ -914,10 +1105,14 @@ def mfa_setup():
 def sso_portal():
     """Cổng khởi động SSO tập trung (Unified SSO Launchpad)."""
     clients = DBManager.get_sso_clients()
-    is_authenticated = session.get('logged_in', False)
-    current_username = session.get('username', '')
-    current_role = session.get('role', '')
-    display_name = session.get('display_name', current_username)
+    is_authenticated = False
+    if session.get('logged_in'):
+        is_authenticated = _is_authenticated_session_active(require_db=True)
+        if not is_authenticated:
+            flash('Phiên làm việc đã hết hạn hoặc bị thu hồi. Vui lòng đăng nhập lại.', 'warning')
+    current_username = session.get('username', '') if is_authenticated else ''
+    current_role = session.get('role', '') if is_authenticated else ''
+    display_name = session.get('display_name', current_username) if is_authenticated else ''
     
     if current_role == 'user':
         clients = [c for c in clients if c['client_id'] != 'nac_admin']
@@ -1017,7 +1212,7 @@ def oauth_authorize():
         if code_challenge_method not in ['S256', 'PLAIN']:
             return jsonify({"error": "invalid_request", "error_description": "Unsupported code_challenge_method"}), 400
 
-    if not session.get('logged_in'):
+    if not session.get('logged_in') or not _is_authenticated_session_active(require_db=True):
         return redirect(url_for('login', next=request.url))
 
     username = session.get('username')
@@ -1136,7 +1331,10 @@ def oauth_token():
     )
 
     # Ghi nhận phiên ứng dụng vệ tinh vào DB để quản lý Single Logout (SLO) & Anti-Replay
-    current_sid = getattr(session, 'sid', None) or request.args.get('sid') or request.form.get('sid') or secrets.token_hex(6)
+    if session.get('logged_in') and _is_authenticated_session_active(require_db=True):
+        current_sid = session.sid
+    else:
+        current_sid = secrets.token_urlsafe(32)
     DBManager.record_sso_client_session(session_id=current_sid, client_id=client_id, username=username, access_token_jti=jti)
 
     return jsonify({
@@ -1159,12 +1357,17 @@ def oauth_userinfo():
         base_url = request.host_url.rstrip('/')
         claims = verify_jwt(token, expected_iss=base_url)
         
-        # Chống Session Replay Attack: Kiểm tra xem token jti có bị thu hồi bởi SLO không
+        # Chống Session Replay Attack: Kiểm tra xem token jti có bị thu hồi bởi SLO / hết hạn timeout không
         jti = claims.get('jti')
-        if jti and not DBManager.is_sso_session_valid(session_id=None, jti=jti):
+        if jti and not DBManager.is_sso_session_valid(
+            session_id=None,
+            jti=jti,
+            idle_timeout_seconds=Config.SESSION_IDLE_TIMEOUT_SECONDS,
+            absolute_timeout_seconds=Config.SESSION_ABSOLUTE_TIMEOUT_SECONDS
+        ):
             return jsonify({
                 "error": "invalid_token",
-                "error_description": "Token has been revoked by Single Logout (SLO). Session Replay Attack blocked."
+                "error_description": "Token has been revoked or expired. Session Replay Attack blocked."
             }), 401
         
         username = claims.get('sub')
@@ -1190,7 +1393,8 @@ def get_or_create_app_session(client_id: str):
     Kiểm tra và thiết lập phiên cho từng ứng dụng mô phỏng qua SSO IdP.
     Chống tấn công chiếm phiên (Session Replay Attack) bằng cách kiểm tra hiệu lực phiên với IdP.
     """
-    if not session.get('logged_in'):
+    if not session.get('logged_in') or not _is_authenticated_session_active(require_db=True):
+        flash('Phiên làm việc đã hết hạn hoặc bị thu hồi do Single Logout (SLO). Vui lòng đăng nhập lại.', 'warning')
         return None, redirect(url_for('login', next=request.url))
     
     current_sid = getattr(session, 'sid', None)
@@ -1214,24 +1418,14 @@ def get_or_create_app_session(client_id: str):
         flash('TÀI KHOẢN ĐANG BỊ CÁCH LY (VLAN 99)! Toàn bộ quyền truy cập vào các ứng dụng nội bộ đã bị khóa. Vui lòng liên hệ Quản trị viên để được mở khóa.', 'danger')
         return None, redirect(url_for('sso_portal'))
 
-    # 3. Chống Session Replay Attack: Kiểm tra xem phiên SSO Master hoặc Client có bị thu hồi bởi SLO không
-    if current_sid and username:
-        conn = get_db_connection()
-        try:
-            with conn.cursor() as cursor:
-                cursor.execute("SELECT is_active, logged_out_at FROM sso_sessions WHERE session_id = %s", (current_sid,))
-                m_row = cursor.fetchone()
-                if m_row and (m_row.get('is_active') == 0 or m_row.get('logged_out_at') is not None):
-                    session.pop(f'app_{client_id}_active', None)
-                    flash('Phiên làm việc đã bị thu hồi do Single Logout (SLO). Đã ngăn chặn tấn công chiếm phiên (Session Replay Attack) thành công! Vui lòng đăng nhập lại.', 'warning')
-                    return None, redirect(url_for('login'))
-                elif not m_row:
-                    DBManager.record_sso_master_session(current_sid, username, client_ip, request.user_agent.string)
-        finally:
-            conn.close()
-
-    if not DBManager.is_sso_session_valid(session_id=current_sid, client_id=client_id):
-        session.pop(f'app_{client_id}_active', None)
+    # 3. Chống Session Replay Attack: Kiểm tra phiên client tương ứng chưa bị thu hồi
+    if not DBManager.is_sso_session_valid(
+        session_id=current_sid,
+        client_id=client_id,
+        idle_timeout_seconds=Config.SESSION_IDLE_TIMEOUT_SECONDS,
+        absolute_timeout_seconds=Config.SESSION_ABSOLUTE_TIMEOUT_SECONDS
+    ):
+        _invalidate_current_session()
         flash('Phiên làm việc đã bị thu hồi do Single Logout (SLO). Đã ngăn chặn tấn công chiếm phiên (Session Replay Attack) thành công! Vui lòng đăng nhập lại.', 'warning')
         return None, redirect(url_for('login'))
 
@@ -1239,10 +1433,6 @@ def get_or_create_app_session(client_id: str):
     jti = secrets.token_hex(16)
     DBManager.record_sso_client_session(session_id=current_sid, client_id=client_id, username=username, access_token_jti=jti)
     session[f'app_{client_id}_active'] = True
-
-    group = resolve_user_group(username)
-    vlan_map = {'quantri': 10, 'sinhvien': 20, 'giangvien': 30, 'quarantine': 99}
-    vlan = vlan_map.get(group, 99)
 
     user_info = {
         'username': username,
@@ -1257,6 +1447,10 @@ def get_or_create_app_session(client_id: str):
 @app.route('/sso/simulate-app/<client_id>')
 def sso_simulate_app(client_id):
     """Điều hướng tới Website mô phỏng riêng biệt tương ứng theo client_id."""
+    if not session.get('logged_in') or not _is_authenticated_session_active(require_db=True):
+        flash('Vui lòng đăng nhập để truy cập ứng dụng.', 'warning')
+        return redirect(url_for('login', next=request.url))
+
     username = session.get('username')
     client_ip = request.remote_addr or '127.0.0.1'
     ip_lock = DBManager.check_dashboard_ip_lock(client_ip)
@@ -1279,6 +1473,23 @@ def sso_simulate_app(client_id):
     endpoint = app_map.get(client_id)
     if endpoint:
         return redirect(url_for(endpoint))
+
+    external_app_map = {
+        'toolnest': os.getenv('SSO_APP_TOOLNEST_LAUNCH_URL', 'http://localhost:5001/api/auth/sso/login'),
+        'room_rental': os.getenv('SSO_APP_ROOMRENTAL_LAUNCH_URL', 'https://localhost:8443/api/auth/sso/login'),
+    }
+    external_url = external_app_map.get(client_id)
+    if external_url:
+        current_sid = getattr(session, 'sid', None)
+        if current_sid:
+            DBManager.record_sso_client_session(
+                session_id=current_sid,
+                client_id=client_id,
+                username=username,
+                access_token_jti=secrets.token_hex(16)
+            )
+        return redirect(external_url)
+
     flash("Ứng dụng không tồn tại", "danger")
     return redirect(url_for('sso_portal'))
 
@@ -1288,7 +1499,7 @@ def app_qldt():
     user_info, err = get_or_create_app_session('qldt_lms')
     if err:
         return err
-    return render_template('apps/qldt.html', user=user_info, session_id=session.sid, client_id='qldt_lms')
+    return render_template('apps/qldt.html', user=user_info, session_id=_session_fingerprint(session.sid), client_id='qldt_lms')
 
 @app.route('/apps/elibrary')
 def app_elibrary():
@@ -1296,7 +1507,7 @@ def app_elibrary():
     user_info, err = get_or_create_app_session('elibrary')
     if err:
         return err
-    return render_template('apps/elibrary.html', user=user_info, session_id=session.sid, client_id='elibrary')
+    return render_template('apps/elibrary.html', user=user_info, session_id=_session_fingerprint(session.sid), client_id='elibrary')
 
 @app.route('/apps/vpn')
 def app_vpn():
@@ -1304,7 +1515,7 @@ def app_vpn():
     user_info, err = get_or_create_app_session('vpn_portal')
     if err:
         return err
-    return render_template('apps/vpn.html', user=user_info, session_id=session.sid, client_id='vpn_portal')
+    return render_template('apps/vpn.html', user=user_info, session_id=_session_fingerprint(session.sid), client_id='vpn_portal')
 
 @app.route('/apps/webmail')
 def app_webmail():
@@ -1315,89 +1526,104 @@ def app_webmail():
     username = user_info.get('username') if user_info else ''
     user_email = user_info.get('email') if user_info else ''
     user_reset_emails = [e for e in SIMULATED_OUTBOX if e.get('username') == username or e.get('to') == user_email]
-    return render_template('apps/webmail.html', user=user_info, session_id=session.sid, client_id='webmail', reset_emails=user_reset_emails)
+    return render_template('apps/webmail.html', user=user_info, session_id=_session_fingerprint(session.sid), client_id='webmail', reset_emails=user_reset_emails)
 
 # ====================================================================
 # SINGLE LOGOUT (SLO) & SESSION REVOCATION ENDPOINTS
 # ====================================================================
+def _perform_logout_cleanup(revoke_all: bool = False):
+    """Thu hồi phiên trong DB và xóa khỏi RAM + Cookie HttpOnly."""
+    username = session.get('username')
+    current_sid = getattr(session, 'sid', None) if session.get('logged_in') else request.cookies.get(Config.SESSION_COOKIE_NAME)
+    if revoke_all and username:
+        revoked_count = DBManager.terminate_sso_single_logout(username=username, revoke_all=True)
+        app.session_interface.evict_user_sessions(username)
+    elif current_sid:
+        revoked_count = DBManager.terminate_sso_single_logout(session_id=current_sid)
+        app.session_interface.evict_session(current_sid)
+    elif username:
+        revoked_count = DBManager.terminate_sso_single_logout(username=username, revoke_all=True)
+        app.session_interface.evict_user_sessions(username)
+    else:
+        revoked_count = 0
+
+    _invalidate_current_session()
+    return username or 'UNKNOWN', revoked_count
+
 @app.route('/sso/single-logout')
 def sso_single_logout():
     """
     Kích hoạt Single Logout (SLO):
-    Hủy toàn bộ phiên Master tại Cổng SSO và tất cả các phiên làm việc trên các Website liên kết.
-    Ngăn chặn triệt để tấn công chiếm phiên (Session Replay Attack).
+    Hủy phiên Master tại Cổng SSO và tất cả các phiên làm việc trên các Website liên kết.
+    Hỗ trợ ?all=1 để đăng xuất tất cả thiết bị/phiên của tài khoản.
     """
-    username = session.get('username', 'UNKNOWN')
-    current_sid = getattr(session, 'sid', None) or request.args.get('sid')
-    
-    revoked_count = DBManager.terminate_sso_single_logout(session_id=current_sid, username=username if not current_sid else None)
-    
+    revoke_all = request.args.get('all') == '1'
+    username, revoked_count = _perform_logout_cleanup(revoke_all=revoke_all)
+
     DBManager.add_audit_log(
         actor=username,
-        action="SSO_SINGLE_LOGOUT",
+        action="SSO_LOGOUT_ALL" if revoke_all else "SSO_SINGLE_LOGOUT",
         target="ALL_CONNECTED_APPS",
-        new_value=f"Kích hoạt Single Logout (SLO). Thu hồi thành công {revoked_count} phiên ứng dụng vệ tinh.",
+        new_value=f"Kích hoạt Single Logout ({'tất cả thiết bị' if revoke_all else 'phiên hiện tại'}). Thu hồi thành công {revoked_count} phiên ứng dụng vệ tinh.",
         ip=request.remote_addr
     )
-    
-    session.clear()
-    if current_sid and current_sid in app.session_interface.store:
-        app.session_interface.store.pop(current_sid, None)
-    flash('Bạn đã thực hiện Đăng xuất tập trung (Single Logout - SLO). Toàn bộ phiên làm việc trên các Website liên kết đã tự động hết hạn an toàn (Chống Session Replay Attack)!', 'success')
-    resp = make_response(redirect(url_for('login')))
-    resp.delete_cookie('nac_session_sid', path='/')
-    return resp
+
+    if revoke_all:
+        flash('Bạn đã đăng xuất khỏi TẤT CẢ các thiết bị và thu hồi toàn bộ phiên SSO liên kết!', 'success')
+    else:
+        flash('Bạn đã thực hiện Đăng xuất tập trung (Single Logout - SLO). Toàn bộ phiên làm việc trên các Website liên kết đã tự động hết hạn an toàn (Chống Session Replay Attack)!', 'success')
+    return redirect(url_for('login'))
+
+@app.route('/sso/logout-all', methods=['GET', 'POST'])
+@login_required
+def sso_logout_all():
+    """Đăng xuất khỏi toàn bộ phiên & thiết bị của tài khoản hiện tại."""
+    username, revoked_count = _perform_logout_cleanup(revoke_all=True)
+    DBManager.add_audit_log(
+        actor=username,
+        action="SSO_LOGOUT_ALL",
+        target="ALL_USER_SESSIONS",
+        new_value=f"Thu hồi toàn bộ phiên đăng nhập trên mọi thiết bị. Số phiên ứng dụng bị thu hồi: {revoked_count}.",
+        ip=request.remote_addr
+    )
+    flash(f'Đã đăng xuất khỏi tất cả các thiết bị và thu hồi {revoked_count} phiên ứng dụng liên kết.', 'success')
+    return redirect(url_for('login'))
 
 @app.route('/oauth/logout', methods=['GET', 'POST'])
 def oauth_logout():
     """OpenID Connect RP-Initiated Logout Endpoint (RFC 8414 / OIDC Core)."""
     post_logout_redirect_uri = request.args.get('post_logout_redirect_uri') or request.form.get('post_logout_redirect_uri')
     client_id = request.args.get('client_id') or request.form.get('client_id')
-    current_sid = getattr(session, 'sid', None) or request.args.get('sid')
-    username = session.get('username')
+    revoke_all = (request.args.get('all') == '1') or (request.form.get('all') == '1')
 
-    revoked_count = DBManager.terminate_sso_single_logout(session_id=current_sid, username=username)
+    username, revoked_count = _perform_logout_cleanup(revoke_all=revoke_all)
     DBManager.add_audit_log(
-        actor=username or 'CLIENT_APP',
+        actor=username if username != 'UNKNOWN' else 'CLIENT_APP',
         action="OIDC_RP_LOGOUT",
         target=client_id or 'ALL_APPS',
-        new_value=f"SLO triggered via RP-Initiated Logout. Revoked {revoked_count} app sessions.",
+        new_value=f"SLO triggered via RP-Initiated Logout (all={revoke_all}). Revoked {revoked_count} app sessions.",
         ip=request.remote_addr
     )
-    session.clear()
-    if current_sid and current_sid in app.session_interface.store:
-        app.session_interface.store.pop(current_sid, None)
     if post_logout_redirect_uri and is_safe_redirect_url(post_logout_redirect_uri):
-        resp = make_response(redirect(post_logout_redirect_uri))
-    else:
-        flash('Đăng xuất thành công qua OIDC Single Logout.', 'info')
-        resp = make_response(redirect(url_for('login')))
-    resp.delete_cookie('nac_session_sid', path='/')
-    return resp
+        return redirect(post_logout_redirect_uri)
+    flash('Đăng xuất thành công qua OIDC Single Logout.', 'info')
+    return redirect(url_for('login'))
 
 @app.route('/logout')
 def logout():
     """Đăng xuất khỏi Dashboard và kích hoạt Single Logout (SLO) cho các ứng dụng vệ tinh."""
-    actor = session.get('username', 'UNKNOWN')
-    current_sid = getattr(session, 'sid', None) or request.args.get('sid')
-    
-    # Hủy toàn bộ phiên SSO liên kết
-    revoked_count = DBManager.terminate_sso_single_logout(session_id=current_sid, username=actor if not current_sid else None)
-    
+    revoke_all = request.args.get('all') == '1'
+    actor, revoked_count = _perform_logout_cleanup(revoke_all=revoke_all)
+
     DBManager.add_audit_log(
         actor=actor,
-        action="DASHBOARD_LOGOUT",
+        action="DASHBOARD_LOGOUT_ALL" if revoke_all else "DASHBOARD_LOGOUT",
         target="SYSTEM",
-        new_value=f"Đăng xuất và kích hoạt SLO. Thu hồi {revoked_count} phiên ứng dụng.",
+        new_value=f"Đăng xuất và kích hoạt SLO (all={revoke_all}). Thu hồi {revoked_count} phiên ứng dụng.",
         ip=request.remote_addr
     )
-    session.clear()
-    if current_sid and current_sid in app.session_interface.store:
-        app.session_interface.store.pop(current_sid, None)
     flash('Bạn đã đăng xuất an toàn khỏi Cổng SSO và các Website liên kết.', 'info')
-    resp = make_response(redirect(url_for('login')))
-    resp.delete_cookie('nac_session_sid', path='/')
-    return resp
+    return redirect(url_for('login'))
 
 # ==========================================================
 # DASHBOARD VIEWS
@@ -1463,15 +1689,13 @@ def user_create():
 
     if not uid or not cn or not password:
         flash('Vui lòng nhập đầy đủ Username, Họ tên và Mật khẩu.', 'warning')
-        current_sid = getattr(g, 'sid', None) or request.args.get('sid') or request.form.get('sid')
-        return redirect(url_for('users_list', sid=current_sid))
+        return redirect(url_for('users_list'))
 
     # Kiểm tra chính sách mật khẩu mạnh (Tối thiểu 12 ký tự, hoa, thường, số, ký tự đặc biệt)
     is_valid_pw, pw_err = validate_password_policy(password)
     if not is_valid_pw:
         flash(f'Không thể tạo tài khoản "{uid}": {pw_err}', 'warning')
-        current_sid = getattr(g, 'sid', None) or request.args.get('sid') or request.form.get('sid')
-        return redirect(url_for('users_list', sid=current_sid))
+        return redirect(url_for('users_list'))
 
     try:
         ldap_client.create_user(uid, cn, sn, mail, password, group_name)
@@ -1486,8 +1710,7 @@ def user_create():
     except Exception as e:
         flash(f'Lỗi khi thêm người dùng: {e}', 'danger')
 
-    current_sid = getattr(g, 'sid', None) or request.args.get('sid') or request.form.get('sid')
-    return redirect(url_for('users_list', sid=current_sid))
+    return redirect(url_for('users_list'))
 
 @app.route('/users/delete/<uid>', methods=['POST'])
 @login_required
@@ -1495,17 +1718,19 @@ def user_create():
 def user_delete(uid):
     try:
         ldap_client.delete_user(uid)
+        revoked_count = DBManager.terminate_sso_single_logout(username=uid, revoke_all=True)
+        app.session_interface.evict_user_sessions(uid)
         DBManager.add_audit_log(
             actor=session.get('username'),
             action="DELETE_USER",
             target=uid,
+            new_value=f"Đã xóa tài khoản khỏi LDAP và thu hồi {revoked_count} phiên SSO.",
             ip=request.remote_addr
         )
-        flash(f'Đã xóa tài khoản {uid} khỏi LDAP thành công.', 'success')
+        flash(f'Đã xóa tài khoản {uid} khỏi LDAP và thu hồi {revoked_count} phiên đăng nhập liên quan.', 'success')
     except Exception as e:
         flash(f'Lỗi khi xóa người dùng: {e}', 'danger')
-    current_sid = getattr(g, 'sid', None) or request.args.get('sid') or request.form.get('sid')
-    return redirect(url_for('users_list', sid=current_sid))
+    return redirect(url_for('users_list'))
 
 @app.route('/users/quarantine/<uid>', methods=['POST'])
 @login_required
@@ -1516,7 +1741,8 @@ def user_quarantine(uid):
         ldap_client.quarantine_user(uid)
         
         # 1. Thu hồi tức thì toàn bộ phiên SSO Master và các phiên Client của user (Instant SLO)
-        revoked_count = DBManager.terminate_sso_single_logout(username=uid)
+        revoked_count = DBManager.terminate_sso_single_logout(username=uid, revoke_all=True)
+        app.session_interface.evict_user_sessions(uid)
 
         # 2. Chặn luôn toàn bộ địa chỉ IP liên kết với tài khoản này
         blocked_ips = DBManager.block_user_ip(username=uid, lock_minutes=1440)
@@ -1543,8 +1769,7 @@ def user_quarantine(uid):
         flash(f'Đã đưa người dùng {uid} vào diện cách ly (VLAN 99), thu hồi toàn bộ {revoked_count} phiên SSO và đã chặn IP: {blocked_ips_str}.', 'warning')
     except Exception as e:
         flash(f'Lỗi khi cách ly người dùng: {e}', 'danger')
-    current_sid = getattr(g, 'sid', None) or request.args.get('sid') or request.form.get('sid')
-    return redirect(url_for('users_list', sid=current_sid))
+    return redirect(url_for('users_list'))
 
 @app.route('/users/unlock/<uid>', methods=['POST'])
 @login_required
@@ -1582,8 +1807,7 @@ def user_unlock(uid):
         flash(f'Đã mở khóa tài khoản {uid}, khôi phục về nhóm {target_group} và giải phóng IP: {unblocked_ips_str}.', 'success')
     except Exception as e:
         flash(f'Lỗi khi mở khóa: {e}', 'danger')
-    current_sid = getattr(g, 'sid', None) or request.args.get('sid') or request.form.get('sid')
-    return redirect(url_for('users_list', sid=current_sid))
+    return redirect(url_for('users_list'))
 
 @app.route('/api/live-status')
 @login_required

@@ -39,6 +39,16 @@ clients_to_update = [
         'client_id': 'nac_admin',
         'secret': 'sec_nac_5565',
         'redirect_uri': 'http://localhost:5000/sso/callback'
+    },
+    {
+        'client_id': 'toolnest',
+        'secret': 'sec_toolnest_2026_ptit',
+        'redirect_uri': 'http://localhost:5001/api/auth/sso/callback'
+    },
+    {
+        'client_id': 'room_rental',
+        'secret': 'sec_roomrental_2026_ptit',
+        'redirect_uri': 'https://localhost:8443/api/auth/sso/callback'
     }
 ]
 

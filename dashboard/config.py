@@ -21,6 +21,15 @@ class Config:
     BRUTEFORCE_THRESHOLD = int(os.environ.get('BRUTEFORCE_THRESHOLD', 6))  # 6 failed attempts
     BRUTEFORCE_WINDOW_SECONDS = int(os.environ.get('BRUTEFORCE_WINDOW_SECONDS', 180)) # within 3 minutes
 
+    # Session Security (Cookie HttpOnly only + Idle/Absolute Timeout)
+    SESSION_COOKIE_NAME = os.environ.get('SESSION_COOKIE_NAME', 'nac_session_sid')
+    SESSION_COOKIE_HTTPONLY = True
+    SESSION_COOKIE_SAMESITE = os.environ.get('SESSION_COOKIE_SAMESITE', 'Lax')
+    SESSION_COOKIE_SECURE = os.environ.get('SESSION_COOKIE_SECURE', 'false').lower() in ('true', '1', 'yes')
+    SESSION_IDLE_TIMEOUT_SECONDS = int(os.environ.get('SESSION_IDLE_TIMEOUT_SECONDS', 1800))       # 30 phút không hoạt động
+    SESSION_ABSOLUTE_TIMEOUT_SECONDS = int(os.environ.get('SESSION_ABSOLUTE_TIMEOUT_SECONDS', 28800)) # 8 giờ tối đa
+    SESSION_TOUCH_INTERVAL_SECONDS = int(os.environ.get('SESSION_TOUCH_INTERVAL_SECONDS', 60))     # Cập nhật last_activity tối thiểu mỗi 60s
+
     # SMTP Configuration (Gửi Email xác thực thực tế về Gmail / Mail Server)
     SMTP_ENABLED = os.environ.get('SMTP_ENABLED', 'false').lower() in ('true', '1', 'yes')
     SMTP_SERVER = os.environ.get('SMTP_SERVER', 'smtp.gmail.com')
