@@ -1,8 +1,8 @@
 ldap {
-	server = 'nac_ldap'
-	port = 389
+	server = 'ldaps://ldap.attt.ptit.edu.vn'
+	port = 636
 	identity = 'cn=radius-svc,ou=services,dc=attt,dc=ptit,dc=edu,dc=vn'
-	password = 'RadiusSecret123!'
+	password = $ENV{RADIUS_LDAP_PASSWORD}
 	base_dn = 'dc=attt,dc=ptit,dc=edu,dc=vn'
 
 	update {
@@ -24,6 +24,12 @@ ldap {
 		filter = "(objectClass=groupOfNames)"
 		membership_filter = "(&(objectClass=groupOfNames)(member=%{control:LDAP-UserDn}))"
 		membership_attribute = "cn"
+	}
+
+	tls {
+		ca_file = /etc/raddb/certs/ca.crt
+		require_cert = 'demand'
+		start_tls = no
 	}
 
 	options {

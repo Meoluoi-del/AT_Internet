@@ -4,9 +4,10 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <meta name="color-scheme" content="light">
+    <meta name="csrf-token" content="{{ csrf_token() }}">
     <title>{% block title %}Ứng dụng Đối tác{% endblock %} - Học viện Công nghệ Bưu chính Viễn thông</title>
-    <link rel="stylesheet" href="{{ url_for('static', filename='css/app.css') }}">
-    <script src="{{ url_for('static', filename='js/ui.js') }}" defer></script>
+    <link rel="stylesheet" href="{{ url_for('static', filename='css/app.css', v='3') }}">
+    <script src="{{ url_for('static', filename='js/ui.js', v='2') }}" defer></script>
 </head>
 <body class="app-body">
 {% include '_icons.html' %}
@@ -21,7 +22,7 @@
                 <h1 class="app-name">{% block app_name %}HỆ THỐNG PTIT{% endblock %}</h1>
                 <p class="app-sub">Xác thực tập trung qua OpenID Connect &amp; RADIUS Dynamic VLAN</p>
             </div>
-            <span class="badge" style="margin-left:4px;">SSO Connected</span>
+            <span class="badge badge-connected" style="margin-left:4px;">SSO Connected</span>
         </div>
 
         <div class="row" style="gap:6px;">
@@ -35,30 +36,32 @@
                 </div>
             </div>
 
-            <a href="{{ url_for('sso_portal') }}" class="btn btn-sm">
+            <a href="{{ url_for('sso_portal') }}" class="btn btn-sm btn-nav">
                 <svg class="icon icon-sm" aria-hidden="true"><use href="#i-key"/></svg>
                 <span>Cổng SSO</span>
             </a>
 
-            <a href="{{ url_for('sso_single_logout') }}"
-                onclick="return confirm('Bạn có chắc chắn muốn Đăng xuất tập trung (Single Logout)? Thao tác này sẽ tự động hủy phiên làm việc trên TOÀN BỘ các website trong hệ thống!');"
-                class="btn btn-sm btn-danger">
-                <svg class="icon icon-sm" aria-hidden="true"><use href="#i-power"/></svg>
-                <span>Đăng xuất (SLO)</span>
-            </a>
+            <form method="POST" action="{{ url_for('sso_single_logout') }}" style="display:inline-flex;margin:0;"
+                onsubmit="return confirm('Bạn có chắc chắn muốn Đăng xuất tập trung (Single Logout)? Thao tác này sẽ tự động hủy phiên làm việc trên TOÀN BỘ các website trong hệ thống!');">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                <button type="submit" class="btn btn-sm btn-danger">
+                    <svg class="icon icon-sm" aria-hidden="true"><use href="#i-power"/></svg>
+                    <span>Đăng xuất (SLO)</span>
+                </button>
+            </form>
         </div>
     </div>
 </header>
 
 <main class="app-main">
     <div class="app-shell">
-        <div class="notice" style="margin-bottom:16px;">
+        <div class="notice mb-4">
             <svg class="icon" aria-hidden="true"><use href="#i-info"/></svg>
             <div class="grow">
-                <p style="font-weight:600;">Cơ chế Đăng nhập &amp; Đăng xuất một lần (SSO / SLO) đang hoạt động:</p>
+                <p class="notice-title">Cơ chế Đăng nhập &amp; Đăng xuất một lần (SSO / SLO) đang hoạt động:</p>
                 <p class="notice-sub">Bạn chỉ cần đăng nhập 1 lần tại Cổng SSO để dùng tất cả dịch vụ. Khi bấm <strong>Đăng xuất (SLO)</strong>, phiên trên tất cả các Website liên kết sẽ tự động bị hủy để chống tấn công chiếm phiên (Session Replay Attack).</p>
             </div>
-            <span class="badge nowrap">RS256 Token</span>
+            <span class="badge badge-info nowrap">RS256 Token</span>
         </div>
 
         {% block content %}{% endblock %}

@@ -3,6 +3,7 @@ import re
 import os
 import sys
 import secrets
+from csrf_helper import get_csrf_requests
 
 BASE_URL = "http://127.0.0.1:5000"
 
@@ -17,8 +18,10 @@ def run_tests():
     print("\n[TEST 1] Logging in as OpenLDAP Student 'sv_vinh'...")
     s_student = requests.Session()
     sid_student = secrets.token_hex(6)
+    csrf_stu = get_csrf_requests(s_student, f"{BASE_URL}/login")
 
     login_data = {
+        "csrf_token": csrf_stu,
         "sid": sid_student,
         "username": "sv_vinh",
         "password": "P@ssword123!"
@@ -119,8 +122,10 @@ def run_tests():
     print("\n[TEST 5] Testing OpenLDAP Lecturer Login ('gv_nguyen')...")
     s_lecturer = requests.Session()
     sid_lec = secrets.token_hex(6)
+    csrf_lec = get_csrf_requests(s_lecturer, f"{BASE_URL}/login")
 
     resp = s_lecturer.post(f"{BASE_URL}/login?sid={sid_lec}", data={
+        "csrf_token": csrf_lec,
         "sid": sid_lec,
         "username": "gv_nguyen",
         "password": "P@ssword123!"
@@ -137,8 +142,9 @@ def run_tests():
     # TEST 6: Single Logout (SLO) & Anti-Session Replay Attack Protection
     # -------------------------------------------------------------------------
     print("\n[TEST 6] Testing Single Logout (SLO) & Anti-Session Replay...")
-    # Student triggers SLO
-    resp_slo = s_student.get(f"{BASE_URL}/sso/single-logout?sid={sid_student}", allow_redirects=False)
+    # Student triggers SLO (POST + CSRF token)
+    csrf_slo = get_csrf_requests(s_student, f"{BASE_URL}/sso")
+    resp_slo = s_student.post(f"{BASE_URL}/sso/single-logout", data={"csrf_token": csrf_slo}, allow_redirects=False)
     assert resp_slo.status_code == 302 and "/login" in resp_slo.headers.get('Location', '')
     print("-> Single Logout triggered from SSO Portal.")
 
@@ -154,8 +160,10 @@ def run_tests():
     print("\n[TEST 7] Testing Admin Login ('admin')...")
     s_admin = requests.Session()
     sid_adm = secrets.token_hex(6)
+    csrf_adm = get_csrf_requests(s_admin, f"{BASE_URL}/login")
 
     resp = s_admin.post(f"{BASE_URL}/login?sid={sid_adm}", data={
+        "csrf_token": csrf_adm,
         "sid": sid_adm,
         "username": "admin",
         "password": "AdminPassword123!"

@@ -7,7 +7,7 @@
 {% block content %}
 <div class="stack">
     <!-- HỒ SƠ HỌC VỤ -->
-    <section class="card">
+    <section class="card is-accent">
         <div class="card-body">
             <div class="row-between wrap" style="align-items:flex-start;gap:16px;">
                 <div class="row" style="align-items:flex-start;gap:12px;">
@@ -15,7 +15,7 @@
                     <div>
                         <div class="identity-name">
                             <span class="mono" style="text-transform:uppercase;">{{ user.name }}</span>
-                            <span class="badge">Vai trò: {{ user.group }} (VLAN {{ user.vlan }})</span>
+                            <span class="badge badge-info">Vai trò: {{ user.group }} (VLAN {{ user.vlan }})</span>
                         </div>
                         <p class="identity-sub">
                             Mã định danh sinh viên / cán bộ: <strong class="mono">{{ user.username }}</strong>
@@ -65,7 +65,7 @@
                         <p class="schedule-meta">Tiết 1-3 (07:00 - 09:30) | Phòng LAB 402-A2 | GV: TS. Nguyễn Văn Tuấn</p>
                     </div>
                 </div>
-                <span class="badge">Vào lớp LMS</span>
+                <span class="badge badge-info">Vào lớp LMS</span>
             </div>
 
             <div class="schedule-item">
@@ -87,7 +87,7 @@
                         <p class="schedule-meta">Tiết 7-9 (13:00 - 15:30) | Phòng Thực hành Cisco | GV: ThS. Trần Đức Minh</p>
                     </div>
                 </div>
-                <span class="badge">Nộp bài tập</span>
+                <span class="badge badge-info">Nộp bài tập</span>
             </div>
         </div>
     </section>

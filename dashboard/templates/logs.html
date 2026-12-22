@@ -14,7 +14,7 @@
             <svg class="input-icon icon" aria-hidden="true"><use href="#i-search"/></svg>
             <input type="text" id="logUserSearch" name="user" value="{{ search_user }}" placeholder="Lọc theo Username..." class="input has-icon mono" style="width:200px;">
         </div>
-        <button type="submit" class="btn btn-primary btn-sm">Lọc</button>
+        <button type="submit" class="btn btn-accent btn-sm">Lọc</button>
         {% if search_user %}
         <a href="{{ url_for('logs_view') }}" class="btn btn-sm">Xóa lọc</a>
         {% endif %}

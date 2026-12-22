@@ -8,7 +8,7 @@
         <p class="page-sub">Giám sát trạng thái danh tính OpenLDAP, máy chủ FreeRADIUS và phân vùng Dynamic VLAN</p>
     </div>
     <div class="page-actions">
-        <a href="{{ url_for('users_list') }}" class="btn btn-primary">
+        <a href="{{ url_for('users_list') }}" class="btn btn-accent">
             <svg class="icon" aria-hidden="true"><use href="#i-user-plus"/></svg>
             <span>Thêm User LDAP</span>
         </a>
@@ -21,7 +21,7 @@
 
 <!-- THỐNG KÊ NHANH -->
 <div class="stats-grid">
-    <div class="stat">
+    <div class="stat is-accent">
         <div>
             <p class="stat-label">Tổng tài khoản LDAP</p>
             <p class="stat-value">{{ stats.total_users }}</p>
@@ -30,7 +30,7 @@
         <span class="stat-icon"><svg class="icon" aria-hidden="true"><use href="#i-users"/></svg></span>
     </div>
 
-    <div class="stat">
+    <div class="stat is-ok">
         <div>
             <p class="stat-label">Phân đoạn VLAN</p>
             <p class="stat-value">{{ stats.active_policies }}</p>
@@ -39,13 +39,13 @@
         <span class="stat-icon"><svg class="icon" aria-hidden="true"><use href="#i-server"/></svg></span>
     </div>
 
-    <div class="stat is-alert">
+    <div class="stat {% if stats.today_rejects > 0 %}is-alert{% else %}is-warn{% endif %}">
         <div>
             <p class="stat-label">
                 <svg class="icon icon-sm" aria-hidden="true"><use href="#i-alert"/></svg>
                 <span>Từ chối truy cập</span>
             </p>
-            <p class="stat-value is-danger" id="statTodayRejects">{{ stats.today_rejects }}</p>
+            <p class="stat-value {% if stats.today_rejects > 0 %}is-danger{% endif %}" id="statTodayRejects">{{ stats.today_rejects }}</p>
             <span class="stat-meta">Access-Reject (Hôm nay)</span>
         </div>
         <span class="stat-icon"><svg class="icon" aria-hidden="true"><use href="#i-ban"/></svg></span>
@@ -65,7 +65,7 @@
 </div>
 
 <!-- NHẬT KÝ XÁC THỰC -->
-<section class="card" style="margin-top:12px;">
+<section class="card mt-4">
     <div class="card-head">
         <h3 class="card-title">
             <svg class="icon" aria-hidden="true"><use href="#i-zap"/></svg>
@@ -115,7 +115,7 @@
 </section>
 
 <!-- PANEL PHỤ: ĐẶT DƯỚI NỘI DUNG CHÍNH -->
-<div class="dash-grid" style="margin-top:12px;">
+<div class="dash-grid mt-4">
     <section class="card">
         <div class="card-head">
             <h3 class="card-title">
@@ -133,7 +133,7 @@
                         {% if p.group_name == 'quarantine' %}
                         <span class="badge badge-danger">VLAN {{ p.vlan_id }}</span>
                         {% else %}
-                        <span class="badge">VLAN {{ p.vlan_id }}</span>
+                        <span class="badge badge-info">VLAN {{ p.vlan_id }}</span>
                         {% endif %}
                     </div>
                     <p class="list-sub">{{ p.vlan_name }} &bull; <span class="mono">{{ p.subnet_cidr }}</span></p>

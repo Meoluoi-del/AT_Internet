@@ -7,6 +7,7 @@ except:
 import socket
 import urllib.request
 from radius_client import send_radius_auth
+from env_helper import get_radius_secret
 
 def check_tcp_port(host, port):
     try:
@@ -31,11 +32,10 @@ def run_e2e_verification():
     print("="*75)
     
     # 1. Health Checks
-    print("\n[BƯỚC 1: KIỂM TRA TRẠNG THÁI CÁC CONTAINER DỊCH VỤ]")
+    print("\n[BƯỚC 1: KIỂM TRA TRẠNG THÁI CÁC CỔNG DỊCH VỤ PUBLIC (CỔNG NỘI BỘ 389/636/3306/5000 ĐÃ ĐÓNG)]")
     services = [
-        ("OpenLDAP Server", "127.0.0.1", 389, "TCP"),
-        ("MariaDB Database", "127.0.0.1", 3306, "TCP"),
-        ("Flask Dashboard Web", "127.0.0.1", 5000, "TCP"),
+        ("Nginx HTTPS Proxy", "127.0.0.1", 443, "TCP"),
+        ("Nginx HTTP Redirect", "127.0.0.1", 80, "TCP"),
     ]
     all_healthy = True
     for name, host, port, proto in services:
@@ -56,8 +56,9 @@ def run_e2e_verification():
     ]
 
     passed_count = 0
+    rad_secret = get_radius_secret()
     for title, user, pwd, expected_code, expected_vlan in test_cases:
-        res = send_radius_auth('127.0.0.1', 1812, 'testing123', user, pwd)
+        res = send_radius_auth('127.0.0.1', 1812, rad_secret, user, pwd)
         code_ok = (res['code_name'] == expected_code)
         vlan_ok = (expected_vlan is None) or (str(res['vlan']) == str(expected_vlan))
         

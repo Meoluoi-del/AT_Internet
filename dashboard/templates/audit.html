@@ -77,8 +77,10 @@
                         <td>
                             {% if 'QUARANTINE' in a.action or 'DELETE' in a.action %}
                             <span class="badge badge-danger">{{ a.action }}</span>
+                            {% elif 'UNLOCK' in a.action or 'CREATE' in a.action %}
+                            <span class="badge badge-ok">{{ a.action }}</span>
                             {% else %}
-                            <span class="badge">{{ a.action }}</span>
+                            <span class="badge badge-info">{{ a.action }}</span>
                             {% endif %}
                         </td>
                         <td class="mono"><strong>{{ a.target }}</strong></td>

@@ -1,0 +1,10 @@
+# File ghi đè CHỈ DÙNG KHI DEBUG CỤC BỘ (bind 127.0.0.1, không expose ra 0.0.0.0)
+# Chạy: docker compose -f docker-compose.yml -f docker-compose.debug.yml up -d
+services:
+  nac_ldap:
+    ports:
+      - "127.0.0.1:636:636"
+
+  nac_mariadb:
+    ports:
+      - "127.0.0.1:3306:3306"

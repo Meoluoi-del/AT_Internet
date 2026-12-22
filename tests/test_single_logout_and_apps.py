@@ -6,6 +6,7 @@ import json
 import http.cookiejar
 import secrets
 import pymysql
+from csrf_helper import extract_csrf_token, get_csrf_urllib
 
 os.environ.setdefault('DB_HOST', '127.0.0.1')
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'dashboard'))
@@ -45,8 +46,10 @@ def test_single_logout_and_apps():
     print("\n[BƯỚC 1: ĐĂNG NHẬP MỘT LẦN DUY NHẤT QUA CỔNG SSO]")
     opener, cj = get_session()
     sid = secrets.token_hex(6)
+    login_csrf = get_csrf_urllib(opener, f"{BASE_URL}/login")
 
     login_post = urllib.parse.urlencode({
+        'csrf_token': login_csrf,
         'username': 'admin',
         'password': 'AdminPassword123!',
         'sid': sid
@@ -54,6 +57,9 @@ def test_single_logout_and_apps():
 
     resp = opener.open(f"{BASE_URL}/login?sid={sid}", data=login_post)
     body = resp.read().decode('utf-8')
+    # Lấy session ID thật từ cookie HttpOnly nac_session_sid
+    actual_sid = next((c.value for c in cj if c.name == 'nac_session_sid'), sid)
+    sid = actual_sid
     assert "Chào mừng" in body or "BẢNG ĐIỀU KHIỂN" in body or resp.status == 200
     print("  [ĐẠT] Đăng nhập Cổng SSO thành công (Master Session được thiết lập).")
 
@@ -129,8 +135,10 @@ def test_single_logout_and_apps():
     # BƯỚC 4: KÍCH HOẠT SINGLE LOGOUT (SLO) TẠI CỔNG SSO
     # -----------------------------------------------------------------
     print("\n[BƯỚC 4: KÍCH HOẠT SINGLE LOGOUT (SLO)]")
+    slo_csrf = extract_csrf_token(portal_body)
     no_red_opener = get_no_redirect_opener(cj)
-    slo_req = urllib.request.Request(f"{BASE_URL}/sso/single-logout?sid={sid}")
+    slo_data = urllib.parse.urlencode({'csrf_token': slo_csrf}).encode('utf-8')
+    slo_req = urllib.request.Request(f"{BASE_URL}/sso/single-logout", data=slo_data)
     slo_resp = no_red_opener.open(slo_req)
     loc = slo_resp.headers.get('Location', '')
     assert 'login' in loc or slo_resp.status in [200, 302]

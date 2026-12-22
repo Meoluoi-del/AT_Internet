@@ -24,7 +24,7 @@
     <section class="card">
         <div class="card-head">
             <h3 class="card-title">
-                <span class="badge">1</span>
+                <span class="step-pill">1</span>
                 <span>Quét mã QR với ứng dụng Authenticator</span>
             </h3>
         </div>
@@ -41,7 +41,7 @@
                 <p class="label" style="margin-bottom:4px;">Khóa bí mật thủ công (Secret Key Base32)</p>
                 <div class="row-between">
                     <span id="secretKeyText" class="code-inline">{{ secret_key }}</span>
-                    <button type="button" onclick="navigator.clipboard.writeText('{{ secret_key }}'); alert('Đã sao chép khóa bí mật!');" class="btn btn-sm">
+                    <button type="button" data-copy-target="secretKeyText" class="btn btn-sm">
                         <svg class="icon icon-sm" aria-hidden="true"><use href="#i-copy"/></svg>
                         <span>Copy</span>
                     </button>
@@ -59,7 +59,7 @@
     <section class="card">
         <div class="card-head">
             <h3 class="card-title">
-                <span class="badge">2</span>
+                <span class="step-pill">2</span>
                 <span>Xác nhận &amp; Kích hoạt</span>
             </h3>
         </div>
@@ -74,6 +74,7 @@
             </div>
 
             <form method="POST" action="{{ url_for('mfa_setup') }}" onsubmit="return confirm('Bạn có chắc chắn muốn tắt xác thực 2 lớp? Tài khoản sẽ giảm mức độ an toàn.');">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
                 <input type="hidden" name="action" value="disable">
                 <button type="submit" class="btn btn-danger btn-block">
                     <svg class="icon" aria-hidden="true"><use href="#i-unlock"/></svg>
@@ -87,6 +88,7 @@
             </p>
 
             <form method="POST" action="{{ url_for('mfa_setup') }}" class="stack-sm">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
                 <input type="hidden" name="action" value="enable">
                 <input type="hidden" name="secret_key" value="{{ secret_key }}">
 
@@ -95,7 +97,7 @@
                     <input type="text" id="mfaSetupCode" name="code" required maxlength="6" pattern="[0-9]{6}" placeholder="123456" autofocus class="input code-input mono">
                 </div>
 
-                <button type="submit" class="btn btn-primary btn-block btn-lg">
+                <button type="submit" class="btn btn-accent btn-block btn-lg">
                     <svg class="icon" aria-hidden="true"><use href="#i-check"/></svg>
                     <span>Kích hoạt Bảo vệ MFA Ngay</span>
                 </button>
@@ -113,8 +115,8 @@
     </div>
 </div>
 
-<!-- QR CODE GENERATOR (qrcodejs) -->
-<script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
+<!-- QR CODE GENERATOR (qrcodejs - hosted locally for strict CSP) -->
+<script src="{{ url_for('static', filename='js/qrcode.min.js') }}"></script>
 <script>
 document.addEventListener("DOMContentLoaded", function() {
     var totpUri = "{{ totp_uri }}";

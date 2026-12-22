@@ -8,9 +8,9 @@ sql {
 
 	server = "nac_mariadb"
 	port = 3306
-	login = "radius"
-	password = "RadPassword123!"
-	radius_db = "radius"
+	login = "$ENV{MYSQL_USER}"
+	password = "$ENV{MYSQL_PASSWORD}"
+	radius_db = "$ENV{MYSQL_DATABASE}"
 
 	acct_table1 = "radacct"
 	acct_table2 = "radacct"

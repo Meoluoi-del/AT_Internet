@@ -1,4 +1,5 @@
 import os
+import ipaddress
 import secrets
 import hashlib
 import threading
@@ -244,12 +245,13 @@ class SecureCookieSessionInterface(SessionInterface):
                 restored = ServerSession(sid, is_new=False)
                 restored['logged_in'] = True
                 restored['username'] = u
-                if u in ADMIN_USERS:
-                    restored['role'] = ADMIN_USERS[u]['role']
-                    restored['display_name'] = ADMIN_USERS[u]['name']
-                    restored['group'] = 'quantri'
-                    restored['vlan'] = '10'
-                    restored['email'] = f"{u}@ptit.edu.vn"
+                dash_user = DBManager.get_dashboard_user(u)
+                if dash_user:
+                    restored['role'] = dash_user['role']
+                    restored['display_name'] = dash_user['display_name']
+                    restored['group'] = dash_user['group_name']
+                    restored['vlan'] = str(dash_user['vlan_id'])
+                    restored['email'] = dash_user['email']
                 else:
                     restored['role'] = 'user'
                     try:
@@ -272,6 +274,7 @@ class SecureCookieSessionInterface(SessionInterface):
                 restored.created_at = now - max(0, age_sec)
                 restored.last_activity = now - max(0, idle_sec)
                 restored.last_db_touch = restored.last_activity
+                restored['csrf_token'] = secrets.token_urlsafe(32)
                 restored.modified = False
                 with self._lock:
                     self.store[sid] = restored
@@ -391,14 +394,212 @@ def _session_fingerprint(sid: str) -> str:
     return hashlib.sha256(sid.encode('utf-8')).hexdigest()[:10].upper()
 
 
+# ====================================================================
+# CSRF PROTECTION (CWE-352): SYNCHRONIZER TOKEN + SIGNED DOUBLE-SUBMIT + ORIGIN CHECK
+# ====================================================================
+CSRF_SAFE_METHODS = {'GET', 'HEAD', 'OPTIONS', 'TRACE'}
+# Chỉ miễn CSRF cho endpoint OAuth 2.0 server-to-server xác thực bằng client_secret + code + PKCE
+CSRF_EXEMPT_ENDPOINTS = {'oauth_token'}
+
+
+def _is_valid_csrf_nonce(nonce: str) -> bool:
+    return (
+        isinstance(nonce, str)
+        and 24 <= len(nonce) <= 128
+        and bool(re.match(r'^[A-Za-z0-9_\-]+$', nonce))
+    )
+
+
+def _sign_anon_csrf_token(nonce: str) -> str:
+    """Ký HMAC-SHA256 cho CSRF nonce ẩn danh (pre-login) bằng SECRET_KEY máy chủ."""
+    secret = (app.config.get('SECRET_KEY') or Config.SECRET_KEY).encode('utf-8')
+    return hmac.new(secret, f"nac-csrf-anon:{nonce}".encode('utf-8'), hashlib.sha256).hexdigest()
+
+
+def _rotate_session_csrf_token() -> str:
+    """Sinh mới (xoay vòng) Anti-CSRF token gắn vào server-side session."""
+    token = secrets.token_urlsafe(32)
+    session['csrf_token'] = token
+    return token
+
+
+def get_csrf_token() -> str:
+    """
+    Trả về Anti-CSRF token cho biểu mẫu/AJAX hiện tại:
+    - Phiên đã đăng nhập hoặc đang chờ MFA: Synchronizer Token lưu trong server-side session.
+    - Khách ẩn danh (pre-login): HMAC-SHA256 Signed Double-Submit Cookie riêng biệt (không tạo nac_session_sid).
+    """
+    if session.get('logged_in') or session.get('mfa_pending'):
+        token = session.get('csrf_token')
+        if not token or not isinstance(token, str) or len(token) < 32:
+            token = _rotate_session_csrf_token()
+        return token
+
+    cached_token = getattr(g, '_anon_csrf_token', None)
+    if cached_token:
+        return cached_token
+
+    nonce = (request.cookies.get(Config.CSRF_COOKIE_NAME) or '').strip()
+    if not _is_valid_csrf_nonce(nonce):
+        nonce = secrets.token_urlsafe(32)
+        g._set_anon_csrf_cookie = nonce
+
+    token = _sign_anon_csrf_token(nonce)
+    g._anon_csrf_token = token
+    return token
+
+
+def _normalize_origin(url_value: str):
+    if not url_value or not isinstance(url_value, str):
+        return None
+    parsed = urllib.parse.urlparse(url_value.strip())
+    if parsed.scheme not in ('http', 'https') or not parsed.netloc:
+        return None
+    return (parsed.scheme.lower(), parsed.netloc.lower())
+
+
+def _validate_request_origin() -> tuple:
+    """Kiểm tra Fetch Metadata (Sec-Fetch-Site) và Origin / Referer phải khớp cùng nguồn."""
+    sec_fetch_site = (request.headers.get('Sec-Fetch-Site') or '').strip().lower()
+    if sec_fetch_site and sec_fetch_site not in ('same-origin', 'none'):
+        return False, f"Sec-Fetch-Site không hợp lệ ({sec_fetch_site})"
+
+    expected_origin = _normalize_origin(request.host_url)
+
+    origin_hdr = request.headers.get('Origin')
+    if origin_hdr is not None:
+        if origin_hdr.strip().lower() == 'null':
+            return False, "Origin header là 'null' (nghi vấn cross-origin / sandboxed iframe)"
+        req_origin = _normalize_origin(origin_hdr)
+        if not req_origin or req_origin != expected_origin:
+            return False, f"Origin không khớp ({origin_hdr})"
+        return True, ""
+
+    referer_hdr = request.headers.get('Referer')
+    if referer_hdr is not None:
+        req_ref = _normalize_origin(referer_hdr)
+        if not req_ref or req_ref != expected_origin:
+            return False, f"Referer không khớp ({referer_hdr})"
+        return True, ""
+
+    return True, ""
+
+
+def _reject_csrf(reason: str):
+    actor = session.get('username') or session.get('mfa_username') or 'ANONYMOUS'
+    client_ip = request.remote_addr or '127.0.0.1'
+    try:
+        DBManager.add_audit_log(
+            actor=actor,
+            action="CSRF_VALIDATION_FAILED",
+            target=f"{request.method} {request.path}",
+            old_val=f"Origin={request.headers.get('Origin', '-')} | Sec-Fetch-Site={request.headers.get('Sec-Fetch-Site', '-')}",
+            new_val=f"Chặn yêu cầu CSRF (CWE-352): {reason}",
+            ip=client_ip
+        )
+    except Exception:
+        pass
+
+    accept_hdr = (request.headers.get('Accept') or '').lower()
+    if request.path.startswith('/api/') or request.is_json or 'application/json' in accept_hdr:
+        return jsonify({
+            'status': 'error',
+            'error': 'csrf_failed',
+            'message': 'Yêu cầu bị từ chối do không vượt qua kiểm tra bảo mật CSRF (CWE-352).'
+        }), 403
+
+    return (
+        "<!DOCTYPE html><html lang='vi'><head><meta charset='UTF-8'>"
+        "<meta name='viewport' content='width=device-width, initial-scale=1.0'>"
+        "<title>403 Forbidden - CSRF Protection</title>"
+        f"<link rel='stylesheet' href='{url_for('static', filename='css/app.css')}'>"
+        "</head><body><main class='auth-page'><div class='auth-card'>"
+        "<h1 class='auth-title' style='color:#dc2626;'>403 - Yêu cầu bị từ chối (CSRF Protection)</h1>"
+        "<p class='auth-sub' style='margin:12px 0;'>Phiên biểu mẫu không hợp lệ hoặc thiếu mã xác thực chống giả mạo yêu cầu (Anti-CSRF Token). Hệ thống đã chặn yêu cầu này để bảo vệ tài khoản khỏi tấn công CSRF (CWE-352).</p>"
+        f"<a href='{url_for('login')}' class='btn btn-primary btn-block'>Quay lại trang chủ / Đăng nhập</a>"
+        "</div></main></body></html>",
+        403
+    )
+
+
+@app.before_request
+def enforce_csrf_protection():
+    """Bảo vệ tập trung chống CSRF (CWE-352) cho toàn bộ state-changing requests."""
+    if request.method in CSRF_SAFE_METHODS:
+        return None
+
+    if request.endpoint in CSRF_EXEMPT_ENDPOINTS:
+        return None
+
+    origin_ok, origin_reason = _validate_request_origin()
+    if not origin_ok:
+        return _reject_csrf(origin_reason)
+
+    submitted_token = (
+        request.form.get(Config.CSRF_FIELD_NAME)
+        or request.headers.get(Config.CSRF_HEADER_NAME)
+        or request.headers.get('X-CSRFToken')
+        or ''
+    ).strip()
+
+    if not submitted_token:
+        return _reject_csrf("Thiếu Anti-CSRF token")
+
+    if session.get('logged_in') or session.get('mfa_pending'):
+        expected_token = session.get('csrf_token')
+        if not expected_token or not isinstance(expected_token, str):
+            return _reject_csrf("Phiên đăng nhập không có Anti-CSRF token hợp lệ")
+        if not hmac.compare_digest(submitted_token, expected_token):
+            return _reject_csrf("Anti-CSRF token không khớp với phiên đăng nhập")
+    else:
+        nonce = (request.cookies.get(Config.CSRF_COOKIE_NAME) or '').strip()
+        if not _is_valid_csrf_nonce(nonce):
+            return _reject_csrf("Thiếu hoặc sai cookie xác thực CSRF (pre-login)")
+        expected_token = _sign_anon_csrf_token(nonce)
+        if not hmac.compare_digest(submitted_token, expected_token):
+            return _reject_csrf("Anti-CSRF token (pre-login) không hợp lệ")
+
+    return None
+
+
 @app.after_request
 def add_security_headers(response):
     response.headers.setdefault('X-Content-Type-Options', 'nosniff')
     response.headers.setdefault('X-Frame-Options', 'SAMEORIGIN')
     response.headers.setdefault('Referrer-Policy', 'strict-origin-when-cross-origin')
+    response.headers.setdefault(
+        'Content-Security-Policy',
+        "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; "
+        "img-src 'self' data:; font-src 'self'; connect-src 'self'; frame-ancestors 'self'; "
+        "form-action 'self'; base-uri 'self'; object-src 'none'; upgrade-insecure-requests;"
+    )
     if session.get('logged_in') and response.mimetype == 'text/html':
         response.headers['Cache-Control'] = 'no-store, no-cache, must-revalidate, private'
         response.headers['Pragma'] = 'no-cache'
+
+    is_secure = Config.SESSION_COOKIE_SECURE or request.is_secure
+    if is_secure:
+        response.headers.setdefault('Strict-Transport-Security', 'max-age=31536000; includeSubDomains')
+    samesite = Config.SESSION_COOKIE_SAMESITE or 'Lax'
+    anon_nonce = getattr(g, '_set_anon_csrf_cookie', None)
+    if anon_nonce and not session.get('logged_in') and not session.get('mfa_pending'):
+        response.set_cookie(
+            Config.CSRF_COOKIE_NAME,
+            anon_nonce,
+            path='/',
+            httponly=True,
+            samesite=samesite,
+            secure=is_secure,
+            max_age=3600
+        )
+    elif (session.get('logged_in') or session.get('mfa_pending')) and request.cookies.get(Config.CSRF_COOKIE_NAME):
+        response.delete_cookie(
+            Config.CSRF_COOKIE_NAME,
+            path='/',
+            httponly=True,
+            samesite=samesite,
+            secure=is_secure
+        )
     return response
 
 ldap_client = LDAPClient()
@@ -406,18 +607,49 @@ ldap_client = LDAPClient()
 # Start Active Defense Background Detector
 detector_instance.start()
 
-# Hardcoded administrative users for Dashboard access control
-ADMIN_USERS = {
-    'admin': {'password': 'AdminPassword123!', 'role': 'admin', 'name': 'Quản Trị Viên Toàn Quyền', 'group': 'quantri', 'vlan': 10},
-    'auditor': {'password': 'AuditorPass123!', 'role': 'auditor', 'name': 'Cán Bộ Kiểm Toán An Toàn', 'group': 'giangvien', 'vlan': 30}
-}
+# Khởi tạo 1 lần duy nhất bảng dashboard_users & seed admin/auditor từ .env với bcrypt
+try:
+    DBManager.seed_dashboard_users_once()
+except Exception as _seed_err:
+    app.logger.error("Không thể khởi tạo bảng dashboard_users lúc khởi động: %s", _seed_err)
+
+
+def is_ip_whitelisted(client_ip: str) -> bool:
+    """Kiểm tra IP có thuộc danh sách ADMIN_IP_WHITELIST cấu hình trong .env (hỗ trợ IP đơn và CIDR)."""
+    whitelist = getattr(Config, 'ADMIN_IP_WHITELIST', ()) or ()
+    if not client_ip or not whitelist:
+        return False
+    try:
+        addr = ipaddress.ip_address(client_ip.strip())
+    except ValueError:
+        return False
+    for entry in whitelist:
+        try:
+            if '/' in entry:
+                if addr in ipaddress.ip_network(entry, strict=False):
+                    return True
+            else:
+                if addr == ipaddress.ip_address(entry):
+                    return True
+        except ValueError:
+            continue
+    return False
+
+
+def get_effective_ip_lock(client_ip: str) -> dict:
+    """Kiểm tra trạng thái chặn IP, miễn chặn nếu IP nằm trong ADMIN_IP_WHITELIST."""
+    if is_ip_whitelisted(client_ip):
+        return {'is_blocked': False, 'minutes_left': 0, 'last_target_user': None, 'whitelisted': True}
+    return DBManager.check_dashboard_ip_lock(client_ip)
+
 
 def resolve_user_group(username: str) -> str:
-    """Xác định nhóm người dùng nhất quán giữa ADMIN_USERS và LDAP."""
+    """Xác định nhóm người dùng nhất quán giữa dashboard_users (MariaDB) và OpenLDAP."""
     if not username:
         return "sinhvien"
-    if username in ADMIN_USERS:
-        return ADMIN_USERS[username].get('group', 'quantri')
+    dash_user = DBManager.get_dashboard_user(username)
+    if dash_user:
+        return dash_user.get('group_name', 'quantri')
     return ldap_client.get_user_group(username) or "sinhvien"
 
 def login_required(f):
@@ -465,7 +697,8 @@ def inject_global_data():
     return {
         'current_user': session.get('username', ''),
         'current_role': session.get('role', ''),
-        'active_alerts': detector_instance.recent_alerts
+        'active_alerts': detector_instance.recent_alerts,
+        'csrf_token': get_csrf_token
     }
 
 # ==========================================================
@@ -482,7 +715,7 @@ def register():
     client_ip = request.remote_addr or '127.0.0.1'
 
     # 1. Kiểm tra xem Địa chỉ IP có đang bị tạm chặn hay không
-    ip_lock = DBManager.check_dashboard_ip_lock(client_ip)
+    ip_lock = get_effective_ip_lock(client_ip)
     if ip_lock['is_blocked']:
         target_user = ip_lock.get('last_target_user') or "tài khoản vi phạm"
         flash(f'Địa chỉ IP của bạn ({client_ip}) đang bị tạm chặn do liên quan đến {target_user}. Không thể đăng ký tài khoản mới.', 'danger')
@@ -508,7 +741,7 @@ def register():
 
         # 3. Chặn các định danh đặc quyền / hệ thống
         RESERVED_USERNAMES = {'admin', 'auditor', 'root', 'administrator', 'system', 'radius', 'guest', 'quarantine', 'quantri'}
-        if uid in RESERVED_USERNAMES or uid in ADMIN_USERS:
+        if uid in RESERVED_USERNAMES or DBManager.get_dashboard_user(uid, include_inactive=True):
             flash(f'Tên đăng nhập "{uid}" là định danh quản trị/hệ thống dành riêng. Vui lòng chọn tên khác.', 'danger')
             return render_template('register.html', uid=uid, cn=cn, mail=mail, group=group)
 
@@ -575,7 +808,7 @@ def forgot_password():
     client_ip = request.remote_addr or '127.0.0.1'
 
     # 1. Kiểm tra xem Địa chỉ IP có đang bị tạm chặn hay không
-    ip_lock = DBManager.check_dashboard_ip_lock(client_ip)
+    ip_lock = get_effective_ip_lock(client_ip)
     if ip_lock['is_blocked']:
         target_user = ip_lock.get('last_target_user') or "tài khoản vi phạm"
         flash(f'Địa chỉ IP của bạn ({client_ip}) đang bị tạm chặn do liên quan đến {target_user}. Vui lòng thử lại sau {ip_lock["minutes_left"]} phút!', 'danger')
@@ -739,27 +972,22 @@ def login():
 
     client_ip = request.remote_addr or '127.0.0.1'
 
-    # 1. Kiểm tra xem Địa chỉ IP có đang bị tạm chặn hay không
-    ip_lock = DBManager.check_dashboard_ip_lock(client_ip)
+    # 1. Kiểm tra xem Địa chỉ IP có đang bị tạm chặn hay không (chỉ miễn cho ADMIN_IP_WHITELIST, KHÔNG bypass bằng mật khẩu)
+    ip_lock = get_effective_ip_lock(client_ip)
     if ip_lock['is_blocked']:
         target_user = ip_lock.get('last_target_user') or "tài khoản vi phạm"
         if request.method == 'POST':
             username = request.form.get('username', '').strip()
-            password = request.form.get('password', '').strip()
-            # Đặc quyền cứu hộ hệ thống: Admin có thể đăng nhập kể cả khi IP bị chặn nếu nhập đúng pass admin
-            if username in ADMIN_USERS and ADMIN_USERS[username]['password'] == password and ADMIN_USERS[username]['role'] == 'admin':
-                pass # Bỏ qua chặn IP cho Quản trị viên cứu hộ
-            else:
-                DBManager.add_audit_log(
-                    actor=client_ip,
-                    action="DASHBOARD_IP_BLOCKED",
-                    target="DASHBOARD",
-                    old_val=f"Attempted username: {username}",
-                    new_val=f"IP đang bị chặn liên quan đến {target_user}. Còn {ip_lock['minutes_left']} phút.",
-                    ip=client_ip
-                )
-                flash(f'Địa chỉ IP của bạn ({client_ip}) đang bị chặn do liên quan đến tài khoản vi phạm bị cách ly ({target_user}). Vui lòng thử lại sau {ip_lock["minutes_left"]} phút!', 'danger')
-                return render_template('login.html', is_ip_blocked=True, lock_minutes=ip_lock['minutes_left'], blocked_target_user=target_user)
+            DBManager.add_audit_log(
+                actor=client_ip,
+                action="DASHBOARD_IP_BLOCKED",
+                target="DASHBOARD",
+                old_val=f"Attempted username: {username}",
+                new_val=f"IP đang bị chặn liên quan đến {target_user}. Còn {ip_lock['minutes_left']} phút.",
+                ip=client_ip
+            )
+            flash(f'Địa chỉ IP của bạn ({client_ip}) đang bị chặn do liên quan đến tài khoản vi phạm bị cách ly ({target_user}). Vui lòng thử lại sau {ip_lock["minutes_left"]} phút!', 'danger')
+            return render_template('login.html', is_ip_blocked=True, lock_minutes=ip_lock['minutes_left'], blocked_target_user=target_user)
         else:
             flash(f'Địa chỉ IP của bạn ({client_ip}) đang bị tạm chặn do liên quan đến {target_user}.', 'danger')
             return render_template('login.html', is_ip_blocked=True, lock_minutes=ip_lock['minutes_left'], blocked_target_user=target_user)
@@ -768,8 +996,9 @@ def login():
         username = request.form.get('username', '').strip()
         password = request.form.get('password', '').strip()
 
-        # Kiểm tra xem Tài khoản username có tồn tại trong hệ thống (ADMIN_USERS hoặc OpenLDAP) hay không
-        is_admin_user = username in ADMIN_USERS
+        # Kiểm tra xem Tài khoản username có tồn tại trong hệ thống (dashboard_users hoặc OpenLDAP) hay không
+        dash_user = DBManager.get_dashboard_user(username)
+        is_admin_user = dash_user is not None
         is_ldap_user = False
         ldap_info = None
 
@@ -807,13 +1036,14 @@ def login():
         user_email = f"{username}@ptit.edu.vn"
 
         if is_admin_user:
-            if ADMIN_USERS[username]['password'] == password:
+            verified_user = DBManager.verify_dashboard_user_credentials(username, password)
+            if verified_user:
                 auth_success = True
-                user_role = ADMIN_USERS[username]['role']
-                user_display_name = ADMIN_USERS[username]['name']
-                user_group = 'quantri'
-                user_vlan = '10'
-                user_email = f"{username}@ptit.edu.vn"
+                user_role = verified_user['role']
+                user_display_name = verified_user['display_name']
+                user_group = verified_user['group_name']
+                user_vlan = str(verified_user['vlan_id'])
+                user_email = verified_user['email']
         elif is_ldap_user:
             if ldap_client.authenticate(username, password):
                 auth_success = True
@@ -837,6 +1067,7 @@ def login():
                     return redirect(url_for('login'))
 
                 app.session_interface.regenerate(session)
+                session.clear()
                 session['mfa_pending'] = True
                 session['mfa_username'] = username
                 session['mfa_role'] = user_role
@@ -845,6 +1076,7 @@ def login():
                 session['mfa_vlan'] = user_vlan
                 session['mfa_email'] = user_email
                 session['mfa_next'] = request.args.get('next', '')
+                _rotate_session_csrf_token()
                 flash('Mật khẩu hợp lệ! Vui lòng nhập mã xác thực OTP 6 số từ ứng dụng Authenticator (MFA Step 2).', 'info')
                 return redirect(url_for('mfa_verify'))
 
@@ -858,6 +1090,7 @@ def login():
             session['group'] = user_group
             session['vlan'] = user_vlan
             session['email'] = user_email
+            _rotate_session_csrf_token()
             
             # Ghi nhận Master Session cho SSO & Single Logout (SLO)
             DBManager.record_sso_master_session(session.sid, username, client_ip, request.user_agent.string)
@@ -996,6 +1229,7 @@ def mfa_verify():
             session['group'] = group
             session['vlan'] = vlan
             session['email'] = email
+            _rotate_session_csrf_token()
             
             # Ghi nhận Master Session cho SSO & Single Logout (SLO)
             DBManager.record_sso_master_session(session.sid, username, request.remote_addr, request.user_agent.string)
@@ -1153,10 +1387,16 @@ def sso_portal():
                            user_vlan=user_vlan,
                            is_quarantined=is_quarantined)
 
+def get_oidc_issuer() -> str:
+    """Trả về OIDC Issuer công khai (ưu tiên biến OIDC_ISSUER để khớp cả khi gọi back-channel nội bộ)."""
+    configured = (getattr(Config, 'OIDC_ISSUER', '') or '').strip().rstrip('/')
+    return configured or request.host_url.rstrip('/')
+
+
 @app.route('/.well-known/openid-configuration')
 def oidc_discovery():
     """OpenID Connect Discovery Document (RFC 8414 / OIDC Core 1.0)."""
-    base_url = request.host_url.rstrip('/')
+    base_url = get_oidc_issuer()
     return jsonify({
         "issuer": f"{base_url}",
         "authorization_endpoint": f"{base_url}/oauth/authorize",
@@ -1296,8 +1536,9 @@ def oauth_token():
     vlan = vlan_map.get(group, 99)
 
     u_info = ldap_client.get_user_info(username)
-    name = (u_info['cn'] if u_info else None) or (ADMIN_USERS.get(username, {}).get('name')) or username
-    email = (u_info['mail'] if u_info else None) or f"{username}@ptit.edu.vn"
+    dash_user = None if u_info else DBManager.get_dashboard_user(username)
+    name = (u_info['cn'] if u_info else None) or (dash_user['display_name'] if dash_user else None) or username
+    email = (u_info['mail'] if u_info else None) or (dash_user['email'] if dash_user else None) or f"{username}@ptit.edu.vn"
 
     jti = secrets.token_hex(16)
     user_info = {
@@ -1310,7 +1551,7 @@ def oauth_token():
         "jti": jti
     }
 
-    base_url = request.host_url.rstrip('/')
+    base_url = get_oidc_issuer()
     scope = request.form.get('scope', 'openid profile email groups vlan')
 
     # Phân tách rõ ràng Payload Access Token và ID Token theo chuẩn RFC 6749 & OpenID Connect Core 1.0
@@ -1354,7 +1595,7 @@ def oauth_userinfo():
     
     token = auth_header.split(' ', 1)[1].strip()
     try:
-        base_url = request.host_url.rstrip('/')
+        base_url = get_oidc_issuer()
         claims = verify_jwt(token, expected_iss=base_url)
         
         # Chống Session Replay Attack: Kiểm tra xem token jti có bị thu hồi bởi SLO / hết hạn timeout không
@@ -1402,7 +1643,7 @@ def get_or_create_app_session(client_id: str):
     client_ip = request.remote_addr or '127.0.0.1'
 
     # 1. Kiểm tra nếu IP đang bị cách ly / chặn trong hệ thống
-    ip_lock = DBManager.check_dashboard_ip_lock(client_ip)
+    ip_lock = get_effective_ip_lock(client_ip)
     if ip_lock['is_blocked']:
         session.pop(f'app_{client_id}_active', None)
         flash(f'ĐỊA CHỈ IP BỊ CHẶN: IP của bạn ({client_ip}) đang bị cách ly. Không được phép truy cập ứng dụng!', 'danger')
@@ -1453,7 +1694,7 @@ def sso_simulate_app(client_id):
 
     username = session.get('username')
     client_ip = request.remote_addr or '127.0.0.1'
-    ip_lock = DBManager.check_dashboard_ip_lock(client_ip)
+    ip_lock = get_effective_ip_lock(client_ip)
     if ip_lock['is_blocked']:
         flash(f'ĐỊA CHỈ IP BỊ CHẶN: IP của bạn ({client_ip}) đang bị cách ly. Không thể truy cập ứng dụng.', 'danger')
         return redirect(url_for('sso_portal'))
@@ -1550,14 +1791,14 @@ def _perform_logout_cleanup(revoke_all: bool = False):
     _invalidate_current_session()
     return username or 'UNKNOWN', revoked_count
 
-@app.route('/sso/single-logout')
+@app.route('/sso/single-logout', methods=['POST'])
 def sso_single_logout():
     """
     Kích hoạt Single Logout (SLO):
     Hủy phiên Master tại Cổng SSO và tất cả các phiên làm việc trên các Website liên kết.
-    Hỗ trợ ?all=1 để đăng xuất tất cả thiết bị/phiên của tài khoản.
+    Chỉ chấp nhận POST kèm Anti-CSRF token (chống Logout CSRF / CWE-352).
     """
-    revoke_all = request.args.get('all') == '1'
+    revoke_all = (request.form.get('all') == '1') or (request.args.get('all') == '1')
     username, revoked_count = _perform_logout_cleanup(revoke_all=revoke_all)
 
     DBManager.add_audit_log(
@@ -1574,10 +1815,10 @@ def sso_single_logout():
         flash('Bạn đã thực hiện Đăng xuất tập trung (Single Logout - SLO). Toàn bộ phiên làm việc trên các Website liên kết đã tự động hết hạn an toàn (Chống Session Replay Attack)!', 'success')
     return redirect(url_for('login'))
 
-@app.route('/sso/logout-all', methods=['GET', 'POST'])
+@app.route('/sso/logout-all', methods=['POST'])
 @login_required
 def sso_logout_all():
-    """Đăng xuất khỏi toàn bộ phiên & thiết bị của tài khoản hiện tại."""
+    """Đăng xuất khỏi toàn bộ phiên & thiết bị của tài khoản hiện tại (chỉ POST + CSRF token)."""
     username, revoked_count = _perform_logout_cleanup(revoke_all=True)
     DBManager.add_audit_log(
         actor=username,
@@ -1591,10 +1832,27 @@ def sso_logout_all():
 
 @app.route('/oauth/logout', methods=['GET', 'POST'])
 def oauth_logout():
-    """OpenID Connect RP-Initiated Logout Endpoint (RFC 8414 / OIDC Core)."""
-    post_logout_redirect_uri = request.args.get('post_logout_redirect_uri') or request.form.get('post_logout_redirect_uri')
-    client_id = request.args.get('client_id') or request.form.get('client_id')
-    revoke_all = (request.args.get('all') == '1') or (request.form.get('all') == '1')
+    """
+    OpenID Connect RP-Initiated Logout Endpoint (RFC 8414 / OIDC Core).
+    - GET: Hiển thị trang xác nhận đăng xuất kèm Anti-CSRF token (chống Logout CSRF qua chuyển hướng GET).
+    - POST: Thực thi Single Logout sau khi vượt qua kiểm tra CSRF.
+    """
+    post_logout_redirect_uri = request.form.get('post_logout_redirect_uri') or request.args.get('post_logout_redirect_uri')
+    client_id = request.form.get('client_id') or request.args.get('client_id')
+    revoke_all = (request.form.get('all') == '1') or (request.args.get('all') == '1')
+
+    if request.method == 'GET':
+        if not session.get('logged_in') or not _is_authenticated_session_active(require_db=True):
+            if post_logout_redirect_uri and is_safe_redirect_url(post_logout_redirect_uri):
+                return redirect(post_logout_redirect_uri)
+            return redirect(url_for('login'))
+        return render_template(
+            'logout_confirm.html',
+            username=session.get('username', ''),
+            client_id=client_id or '',
+            post_logout_redirect_uri=post_logout_redirect_uri or '',
+            revoke_all=revoke_all
+        )
 
     username, revoked_count = _perform_logout_cleanup(revoke_all=revoke_all)
     DBManager.add_audit_log(
@@ -1609,10 +1867,10 @@ def oauth_logout():
     flash('Đăng xuất thành công qua OIDC Single Logout.', 'info')
     return redirect(url_for('login'))
 
-@app.route('/logout')
+@app.route('/logout', methods=['POST'])
 def logout():
-    """Đăng xuất khỏi Dashboard và kích hoạt Single Logout (SLO) cho các ứng dụng vệ tinh."""
-    revoke_all = request.args.get('all') == '1'
+    """Đăng xuất khỏi Dashboard và kích hoạt Single Logout (SLO) cho các ứng dụng vệ tinh (chỉ POST + CSRF token)."""
+    revoke_all = (request.form.get('all') == '1') or (request.args.get('all') == '1')
     actor, revoked_count = _perform_logout_cleanup(revoke_all=revoke_all)
 
     DBManager.add_audit_log(

@@ -42,5 +42,10 @@ Thumbs.db
 desktop.ini
 
 # Secrets & Private Keys
+.env
+.env.*
+!.env.example
+certs/
 dashboard/keys/
 *.pem
+*.key

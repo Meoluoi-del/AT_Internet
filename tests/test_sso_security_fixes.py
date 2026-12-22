@@ -10,6 +10,7 @@ import time
 import secrets
 from cryptography.hazmat.primitives.asymmetric import padding
 from cryptography.hazmat.primitives import hashes, serialization
+from csrf_helper import extract_csrf_token, get_csrf_urllib
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'dashboard'))
 
@@ -67,25 +68,31 @@ def test_sso_fixes():
     ]
 
     for evil_url in malicious_urls:
+        no_red_iter, _ = get_no_redirect_opener()
+        csrf_tok = get_csrf_urllib(no_red_iter, f"{BASE_URL}/login")
         login_post = urllib.parse.urlencode({
+            'csrf_token': csrf_tok,
             'username': 'admin',
             'password': 'AdminPassword123!'
         }).encode('utf-8')
         
         req = urllib.request.Request(f"{BASE_URL}/login?next={urllib.parse.quote(evil_url)}", data=login_post)
-        resp = no_red_opener.open(req)
+        resp = no_red_iter.open(req)
         loc = resp.headers.get('Location', '')
         # Phải chuyển hướng về index (/) hoặc trang nội bộ, tuyệt đối không ra ngoài
         assert "evil.com" not in loc and "attacker.com" not in loc, f"Open Redirect bị khai thác qua: {evil_url} -> Location: {loc}"
         print(f"  [ĐẠT] Chặn thành công Open Redirect với payload: {evil_url:25} -> Chuyển hướng an toàn: {loc}")
 
     # Thử next hợp lệ dạng relative URL (/policies)
+    no_red_safe, _ = get_no_redirect_opener()
+    csrf_safe = get_csrf_urllib(no_red_safe, f"{BASE_URL}/login")
     safe_post = urllib.parse.urlencode({
+        'csrf_token': csrf_safe,
         'username': 'admin',
         'password': 'AdminPassword123!'
     }).encode('utf-8')
     req_safe = urllib.request.Request(f"{BASE_URL}/login?next=/policies", data=safe_post)
-    resp_safe = no_red_opener.open(req_safe)
+    resp_safe = no_red_safe.open(req_safe)
     loc_safe = resp_safe.headers.get('Location', '')
     assert loc_safe.startswith('/policies') or 'policies' in loc_safe, f"Safe redirect failed: {loc_safe}"
     print(f"  [ĐẠT] Cho phép chuyển hướng an toàn hợp lệ: /policies -> Location: {loc_safe}")
@@ -126,8 +133,10 @@ def test_sso_fixes():
     print("\n[MỤC 3: ĐĂNG NHẬP ADMIN ĐỂ THỰC HIỆN OAUTH AUTHORIZE]")
     # Tạo sid độc lập
     sid = secrets.token_hex(6)
+    csrf_login = get_csrf_urllib(opener, f"{BASE_URL}/login")
     login_url = f"{BASE_URL}/login?sid={sid}"
     login_data = urllib.parse.urlencode({
+        'csrf_token': csrf_login,
         'username': 'admin',
         'password': 'AdminPassword123!',
         'sid': sid
@@ -141,7 +150,8 @@ def test_sso_fixes():
         from models import DBManager
         mfa_rec = DBManager.get_user_mfa('admin')
         totp_code = get_totp_code(mfa_rec['secret_key'])
-        mfa_post = urllib.parse.urlencode({'code': totp_code, 'sid': sid}).encode('utf-8')
+        mfa_csrf = extract_csrf_token(login_body)
+        mfa_post = urllib.parse.urlencode({'csrf_token': mfa_csrf, 'code': totp_code, 'sid': sid}).encode('utf-8')
         mfa_resp = opener.open(f"{BASE_URL}/mfa/verify?sid={sid}", data=mfa_post)
         print("  [ĐẠT] Đã hoàn thành xác thực MFA Bước 2 cho Admin.")
     else:

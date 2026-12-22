@@ -11,7 +11,7 @@
 
 <div class="policy-grid">
     {% for p in policies %}
-    <section class="card {% if p.group_name == 'quarantine' %}is-alert{% endif %}" style="{% if p.group_name == 'quarantine' %}border-color:var(--destructive);{% endif %}">
+    <section class="card {% if p.group_name == 'quarantine' %}is-alert{% else %}is-accent{% endif %}">
         <div class="card-head">
             <div class="policy-head">
                 <span class="policy-vlan">{{ p.vlan_id }}</span>
@@ -75,6 +75,7 @@
         </div>
 
         <form method="POST" action="{{ url_for('policy_update') }}" class="modal-body">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
             <input type="hidden" name="group_name" id="edit_group_name">
 
             <div class="field">
@@ -104,9 +105,9 @@
                 </div>
             </div>
 
-            <div class="modal-foot" style="margin:0 -14px -14px;padding:12px 14px;">
+            <div class="modal-foot">
                 <button type="button" onclick="document.getElementById('modalEditPolicy').classList.add('hidden')" class="btn">Hủy</button>
-                <button type="submit" class="btn btn-primary">Lưu Chính Sách</button>
+                <button type="submit" class="btn btn-accent">Lưu Chính Sách</button>
             </div>
         </form>
     </div>

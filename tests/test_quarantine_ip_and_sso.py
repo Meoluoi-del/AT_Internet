@@ -3,6 +3,7 @@ import re
 import os
 import sys
 import secrets
+from csrf_helper import get_csrf_requests
 
 BASE_URL = "http://127.0.0.1:5000"
 
@@ -17,24 +18,29 @@ def run_tests():
     print("\n[STEP 1] Logging in as Admin...")
     s_admin = requests.Session()
     sid_adm = secrets.token_hex(6)
+    csrf_adm_login = get_csrf_requests(s_admin, f"{BASE_URL}/login")
     resp = s_admin.post(f"{BASE_URL}/login?sid={sid_adm}", data={
+        "csrf_token": csrf_adm_login,
         "sid": sid_adm,
         "username": "admin",
         "password": "AdminPassword123!"
     }, allow_redirects=False)
     assert resp.status_code == 302, f"Admin login failed: {resp.status_code}"
+    csrf_adm = get_csrf_requests(s_admin, f"{BASE_URL}/users")
     print("PASSED: Admin logged in.")
 
     # -------------------------------------------------------------------------
     # STEP 2: Ensure test user sv_binh is initially active (sinhvien / VLAN 20)
     # -------------------------------------------------------------------------
     print("\n[STEP 2] Preparing test user 'sv_binh' in active state...")
-    s_admin.post(f"{BASE_URL}/users/unlock/sv_binh?sid={sid_adm}", data={"target_group": "sinhvien"})
+    s_admin.post(f"{BASE_URL}/users/unlock/sv_binh?sid={sid_adm}", data={"csrf_token": csrf_adm, "target_group": "sinhvien"})
 
     # Student sv_binh logs in
     s_student = requests.Session()
     sid_stu = secrets.token_hex(6)
+    csrf_stu_login = get_csrf_requests(s_student, f"{BASE_URL}/login")
     resp = s_student.post(f"{BASE_URL}/login?sid={sid_stu}", data={
+        "csrf_token": csrf_stu_login,
         "sid": sid_stu,
         "username": "sv_binh",
         "password": "P@ssword123!"
@@ -51,7 +57,7 @@ def run_tests():
     # STEP 3: Admin Quarantines sv_binh -> Triggers Instant Session Revocation & IP Block
     # -------------------------------------------------------------------------
     print("\n[STEP 3] Admin quarantines user 'sv_binh'...")
-    resp_q = s_admin.post(f"{BASE_URL}/users/quarantine/sv_binh?sid={sid_adm}", allow_redirects=True)
+    resp_q = s_admin.post(f"{BASE_URL}/users/quarantine/sv_binh?sid={sid_adm}", data={"csrf_token": csrf_adm}, allow_redirects=True)
     assert resp_q.status_code == 200
     assert "diện cách ly (VLAN 99)" in resp_q.text or "cách ly" in resp_q.text
     print("PASSED: Admin triggered quarantine for 'sv_binh'.")
@@ -97,7 +103,7 @@ def run_tests():
     # STEP 5: Admin Unlocks sv_binh -> Restores Access & Unblocks IP
     # -------------------------------------------------------------------------
     print("\n[STEP 5] Admin unlocks user 'sv_binh' and restores to sinhvien...")
-    resp_un = s_admin.post(f"{BASE_URL}/users/unlock/sv_binh?sid={sid_adm}", data={"target_group": "sinhvien"}, allow_redirects=True)
+    resp_un = s_admin.post(f"{BASE_URL}/users/unlock/sv_binh?sid={sid_adm}", data={"csrf_token": csrf_adm, "target_group": "sinhvien"}, allow_redirects=True)
     assert resp_un.status_code == 200
     assert "mở khóa" in resp_un.text.lower() or "giải phóng" in resp_un.text.lower()
     print("PASSED: User 'sv_binh' unlocked and IP unblocked.")
@@ -105,7 +111,9 @@ def run_tests():
     # Log in fresh as sv_binh to verify access restored
     s_stu2 = requests.Session()
     sid_stu2 = secrets.token_hex(6)
+    csrf_stu2 = get_csrf_requests(s_stu2, f"{BASE_URL}/login")
     resp = s_stu2.post(f"{BASE_URL}/login?sid={sid_stu2}", data={
+        "csrf_token": csrf_stu2,
         "sid": sid_stu2,
         "username": "sv_binh",
         "password": "P@ssword123!"

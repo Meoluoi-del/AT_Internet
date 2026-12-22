@@ -1,7 +1,9 @@
 import urllib.request
 import urllib.parse
+import http.cookiejar
 import os
 import sys
+from csrf_helper import extract_csrf_token, get_csrf_urllib
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..', 'dashboard')))
 from models import DBManager, get_db_connection
@@ -21,35 +23,36 @@ def test_dashboard_lockout():
     print("[1] Đã dọn dẹp sạch bảng khóa tài khoản và IP.")
 
     # 2. Thử sai lần 1
-    req0 = urllib.request.urlopen('http://127.0.0.1:5000/login')
-    sid = req0.geturl().split('sid=')[1].split('&')[0] if 'sid=' in req0.geturl() else ''
+    cj = http.cookiejar.CookieJar()
+    opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cj))
+    csrf_tok = get_csrf_urllib(opener, 'http://127.0.0.1:5000/login')
     
-    data1 = urllib.parse.urlencode({'username': 'admin', 'password': 'WrongPassword1', 'sid': sid}).encode()
-    resp1 = urllib.request.urlopen(urllib.request.Request(f'http://127.0.0.1:5000/login?sid={sid}', data=data1)).read().decode('utf-8')
+    data1 = urllib.parse.urlencode({'csrf_token': csrf_tok, 'username': 'admin', 'password': 'WrongPassword1'}).encode()
+    resp1 = opener.open(urllib.request.Request('http://127.0.0.1:5000/login', data=data1)).read().decode('utf-8')
     assert 'còn 4 lần thử' in resp1.lower()
     print("[*] Lần 1: Nhập sai mật khẩu -> Báo còn 4 lần thử thành công.")
 
     # 3. Thử sai lần 2
-    data2 = urllib.parse.urlencode({'username': 'admin', 'password': 'WrongPassword2', 'sid': sid}).encode()
-    resp2 = urllib.request.urlopen(urllib.request.Request(f'http://127.0.0.1:5000/login?sid={sid}', data=data2)).read().decode('utf-8')
+    data2 = urllib.parse.urlencode({'csrf_token': csrf_tok, 'username': 'admin', 'password': 'WrongPassword2'}).encode()
+    resp2 = opener.open(urllib.request.Request('http://127.0.0.1:5000/login', data=data2)).read().decode('utf-8')
     assert 'còn 3 lần thử' in resp2.lower()
     print("[*] Lần 2: Nhập sai mật khẩu -> Báo còn 3 lần thử thành công.")
 
     # 4. Thử sai lần 3
-    data3 = urllib.parse.urlencode({'username': 'admin', 'password': 'WrongPassword3', 'sid': sid}).encode()
-    resp3 = urllib.request.urlopen(urllib.request.Request(f'http://127.0.0.1:5000/login?sid={sid}', data=data3)).read().decode('utf-8')
+    data3 = urllib.parse.urlencode({'csrf_token': csrf_tok, 'username': 'admin', 'password': 'WrongPassword3'}).encode()
+    resp3 = opener.open(urllib.request.Request('http://127.0.0.1:5000/login', data=data3)).read().decode('utf-8')
     assert 'còn 2 lần thử' in resp3.lower()
     print("[*] Lần 3: Nhập sai mật khẩu -> Báo còn 2 lần thử thành công.")
 
     # 5. Thử sai lần 4
-    data4 = urllib.parse.urlencode({'username': 'admin', 'password': 'WrongPassword4', 'sid': sid}).encode()
-    resp4 = urllib.request.urlopen(urllib.request.Request(f'http://127.0.0.1:5000/login?sid={sid}', data=data4)).read().decode('utf-8')
+    data4 = urllib.parse.urlencode({'csrf_token': csrf_tok, 'username': 'admin', 'password': 'WrongPassword4'}).encode()
+    resp4 = opener.open(urllib.request.Request('http://127.0.0.1:5000/login', data=data4)).read().decode('utf-8')
     assert 'còn 1 lần thử' in resp4.lower()
     print("[*] Lần 4: Nhập sai mật khẩu -> Báo còn 1 lần thử thành công.")
 
     # 6. Thử sai lần 5 -> KÍCH HOẠT KHÓA KÉP (1 TIẾNG)
-    data5 = urllib.parse.urlencode({'username': 'admin', 'password': 'WrongPassword5', 'sid': sid}).encode()
-    resp5 = urllib.request.urlopen(urllib.request.Request(f'http://127.0.0.1:5000/login?sid={sid}', data=data5)).read().decode('utf-8')
+    data5 = urllib.parse.urlencode({'csrf_token': csrf_tok, 'username': 'admin', 'password': 'WrongPassword5'}).encode()
+    resp5 = opener.open(urllib.request.Request('http://127.0.0.1:5000/login', data=data5)).read().decode('utf-8')
     assert 'bị khóa trong 1 tiếng' in resp5 or 'quá 5 lần' in resp5
     print("[*] Lần 5: Nhập sai mật khẩu -> KÍCH HOẠT KHÓA KÉP TÀI KHOẢN VÀ CHẶN IP TRONG 1 TIẾNG THÀNH CÔNG!")
 
@@ -78,7 +81,7 @@ def test_dashboard_lockout():
 
     # 8. Thử truy cập lần 6 (bị chặn bởi IP Block)
     print("\n[*] Lần 6: Cố tình truy cập tiếp từ IP đang bị chặn...")
-    resp6 = urllib.request.urlopen(urllib.request.Request(f'http://127.0.0.1:5000/login?sid={sid}')).read().decode('utf-8')
+    resp6 = opener.open(urllib.request.Request('http://127.0.0.1:5000/login')).read().decode('utf-8')
     assert 'IP đang bị tạm chặn' in resp6 or 'tạm chặn' in resp6
     print("[=>] Bị chặn từ cửa ngoài: Form đăng nhập bị khóa và thông báo thời gian còn lại (~60 phút) hiển thị chuẩn xác.")
 
@@ -91,10 +94,11 @@ def test_dashboard_lockout():
     conn.commit()
     conn.close()
 
-    req_ok = urllib.request.urlopen('http://127.0.0.1:5000/login')
-    sid_ok = req_ok.geturl().split('sid=')[1].split('&')[0] if 'sid=' in req_ok.geturl() else ''
-    data_ok = urllib.parse.urlencode({'username': 'admin', 'password': 'AdminPassword123!', 'sid': sid_ok}).encode()
-    resp_ok = urllib.request.urlopen(urllib.request.Request(f'http://127.0.0.1:5000/login?sid={sid_ok}', data=data_ok)).read().decode('utf-8')
+    cj_ok = http.cookiejar.CookieJar()
+    opener_ok = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cj_ok))
+    csrf_ok = get_csrf_urllib(opener_ok, 'http://127.0.0.1:5000/login')
+    data_ok = urllib.parse.urlencode({'csrf_token': csrf_ok, 'username': 'admin', 'password': 'AdminPassword123!'}).encode()
+    resp_ok = opener_ok.open(urllib.request.Request('http://127.0.0.1:5000/login', data=data_ok)).read().decode('utf-8')
     assert 'Chào mừng' in resp_ok or 'TỔNG QUAN' in resp_ok
     print("[*] Đăng nhập thành công với mật khẩu đúng -> Vào Bảng Điều Khiển bình thường.")
 

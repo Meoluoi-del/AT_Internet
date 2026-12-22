@@ -36,10 +36,13 @@
     </div>
     <div class="identity-actions">
         <span class="status status-danger mono">VLAN 99 ISOLATED</span>
-        <a href="{{ url_for('sso_single_logout') }}" class="btn btn-danger btn-sm">
-            <svg class="icon icon-sm" aria-hidden="true"><use href="#i-power"/></svg>
-            <span>Đăng xuất (SLO)</span>
-        </a>
+        <form method="POST" action="{{ url_for('sso_single_logout') }}" style="display:inline-flex;margin:0;">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <button type="submit" class="btn btn-danger btn-sm">
+                <svg class="icon icon-sm" aria-hidden="true"><use href="#i-power"/></svg>
+                <span>Đăng xuất (SLO)</span>
+            </button>
+        </form>
     </div>
 </div>
 {% else %}
@@ -51,7 +54,7 @@
             <div class="identity-name">
                 <span class="mono">{{ display_name or username or 'Khách vãng lai' }}</span>
                 {% if display_name and display_name != username %}<span class="muted small">({{ username }})</span>{% endif %}
-                <span class="badge">Nhóm: {{ user_group }} (VLAN {{ user_vlan }})</span>
+                <span class="badge badge-info">Nhóm: {{ user_group }} (VLAN {{ user_vlan }})</span>
                 <span class="badge">{{ role|upper }}</span>
             </div>
             <p class="identity-sub">
@@ -62,19 +65,23 @@
     <div class="identity-actions">
         <span class="status status-ok mono">IdP Token Active (RS256)</span>
         <div class="row wrap" style="gap:8px;justify-content:flex-end;">
-            <a href="{{ url_for('sso_single_logout') }}"
-                onclick="return confirm('Bạn có chắc chắn muốn Đăng xuất tập trung (Single Logout)? Toàn bộ phiên trên TẤT CẢ các website sẽ tự động hết hạn!');"
-                class="btn btn-danger btn-sm">
-                <svg class="icon icon-sm" aria-hidden="true"><use href="#i-power"/></svg>
-                <span>Đăng xuất tập trung (SLO)</span>
-            </a>
-            <a href="{{ url_for('sso_logout_all') }}"
-                onclick="return confirm('Bạn có chắc chắn muốn đăng xuất khỏi TẤT CẢ các thiết bị và trình duyệt khác đang đăng nhập tài khoản này?');"
-                class="btn btn-sm"
-                title="Thu hồi toàn bộ phiên đăng nhập của tài khoản trên mọi thiết bị">
-                <svg class="icon icon-sm" aria-hidden="true"><use href="#i-logout"/></svg>
-                <span>Đăng xuất tất cả</span>
-            </a>
+            <form method="POST" action="{{ url_for('sso_single_logout') }}" style="display:inline-flex;margin:0;"
+                onsubmit="return confirm('Bạn có chắc chắn muốn Đăng xuất tập trung (Single Logout)? Toàn bộ phiên trên TẤT CẢ các website sẽ tự động hết hạn!');">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                <button type="submit" class="btn btn-danger btn-sm">
+                    <svg class="icon icon-sm" aria-hidden="true"><use href="#i-power"/></svg>
+                    <span>Đăng xuất tập trung (SLO)</span>
+                </button>
+            </form>
+            <form method="POST" action="{{ url_for('sso_logout_all') }}" style="display:inline-flex;margin:0;"
+                onsubmit="return confirm('Bạn có chắc chắn muốn đăng xuất khỏi TẤT CẢ các thiết bị và trình duyệt khác đang đăng nhập tài khoản này?');">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                <button type="submit" class="btn btn-sm"
+                    title="Thu hồi toàn bộ phiên đăng nhập của tài khoản trên mọi thiết bị">
+                    <svg class="icon icon-sm" aria-hidden="true"><use href="#i-logout"/></svg>
+                    <span>Đăng xuất tất cả</span>
+                </button>
+            </form>
         </div>
     </div>
 </div>
@@ -103,10 +110,12 @@
 {% endif %}
 
 <!-- ỨNG DỤNG LIÊN KẾT -->
-<div style="margin-top:20px;">
-    <div class="row" style="margin-bottom:8px;">
-        <svg class="icon" aria-hidden="true"><use href="#i-cube"/></svg>
-        <h3 class="card-title">Các Ứng dụng Liên kết Doanh nghiệp (SSO Connected Apps)</h3>
+<div class="mt-5">
+    <div class="section-bar">
+        <h3 class="card-title">
+            <svg class="icon" aria-hidden="true"><use href="#i-cube"/></svg>
+            <span>Các Ứng dụng Liên kết Doanh nghiệp (SSO Connected Apps)</span>
+        </h3>
     </div>
 
     <div class="app-grid">
@@ -114,16 +123,16 @@
         <section class="card sso-app">
             <div class="card-head">
                 <span class="app-mark"><svg class="icon" aria-hidden="true"><use href="{{ app_icon_sym(app.icon_class) }}"/></svg></span>
-                <span class="badge">{{ app.client_id }}</span>
+                <span class="badge badge-info">{{ app.client_id }}</span>
             </div>
 
-            <div>
+            <div class="sso-app-body">
                 <h4 class="sso-app-title">{{ app.client_name }}</h4>
                 <p class="sso-app-desc">{{ app.description }}</p>
                 <p class="sso-app-callback"><span class="muted">Callback:</span> {{ app.redirect_uri }}</p>
             </div>
 
-            <div class="card-foot" style="margin:0 -14px -14px;padding:11px 14px;">
+            <div class="card-foot">
                 <span class="badge">
                     <svg class="icon icon-sm" aria-hidden="true"><use href="#i-lock"/></svg>
                     OAuth2 / OIDC
@@ -135,7 +144,7 @@
                     <span>Bị khóa cách ly (VLAN 99)</span>
                 </button>
                 {% else %}
-                <a href="{{ url_for('sso_simulate_app', client_id=app.client_id) }}" target="_blank" class="btn btn-primary btn-sm">
+                <a href="{{ url_for('sso_simulate_app', client_id=app.client_id) }}" target="_blank" class="btn btn-accent btn-sm">
                     <span>Truy cập Website</span>
                     <svg class="icon icon-sm" aria-hidden="true"><use href="#i-arrow-up-right"/></svg>
                 </a>

@@ -6,6 +6,7 @@ except:
 
 import time
 from radius_client import send_radius_auth
+from env_helper import get_radius_secret
 
 def simulate_bruteforce_attack(target_user='sv_test', attempts=6):
     print("="*70)
@@ -16,7 +17,7 @@ def simulate_bruteforce_attack(target_user='sv_test', attempts=6):
     
     for i in range(1, attempts + 1):
         fake_pass = f"HackPass_{i}__999"
-        res = send_radius_auth('127.0.0.1', 1812, 'testing123', target_user, fake_pass)
+        res = send_radius_auth('127.0.0.1', 1812, get_radius_secret(), target_user, fake_pass)
         print(f"  [Lần {i}/{attempts}] Thử pass: '{fake_pass}' -> Kết quả: \033[91m{res['code_name']}\033[0m")
         time.sleep(1)
 
@@ -28,7 +29,7 @@ def simulate_bruteforce_attack(target_user='sv_test', attempts=6):
     print("\n[+] Hệ thống đã hoàn tất chu kỳ quét và tự động cô lập tài khoản!")
 
     print("\n[*] Bây giờ, kẻ tấn công (hoặc người dùng) nhập lại với MẬT KHẨU ĐÚNG ('P@ssword123!')...")
-    res_correct = send_radius_auth('127.0.0.1', 1812, 'testing123', target_user, 'P@ssword123!')
+    res_correct = send_radius_auth('127.0.0.1', 1812, get_radius_secret(), target_user, 'P@ssword123!')
     
     print(f"  --> Trạng thái: \033[92m{res_correct['code_name']}\033[0m (Mật khẩu đúng)")
     print(f"  --> Phân đoạn mạng nhận được: \033[91mVLAN {res_correct['vlan']} (QUARANTINE / CÁCH LY)\033[0m")

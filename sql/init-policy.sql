@@ -174,10 +174,8 @@ CREATE TABLE IF NOT EXISTS quarantine_events (
 -- DỮ LIỆU KHỞI TẠO BAN ĐẦU (SEED DATA)
 -- ====================================================================
 
--- Cấu hình NAS Client cho phép mọi địa chỉ trong mạng Docker truy cập với shared secret: testing123
-INSERT INTO nas (nasname, shortname, type, secret, description)
-VALUES ('0.0.0.0/0', 'docker-all', 'other', 'testing123', 'Allow all docker containers')
-ON DUPLICATE KEY UPDATE secret = 'testing123';
+-- Bảng nas: read_clients = no (danh sách client được kiểm soát chặt trong radius/clients.conf từ biến môi trường RADIUS_CLIENT_SUBNET & RADIUS_SECRET)
+-- Không seed sẵn wildcard subnet hoặc secret mặc định yếu.
 
 -- Nạp ma trận chính sách mạng
 INSERT INTO policy_matrix 
@@ -389,4 +387,23 @@ CREATE TABLE IF NOT EXISTS password_reset_tokens (
     INDEX (username),
     INDEX (expires_at)
 ) ENGINE = INNODB DEFAULT CHARSET=utf8mb4;
+
+-- ====================================================================
+-- 12. BẢNG dashboard_users (TÀI KHOẢN QUẢN TRỊ & KIỂM TOÁN BĂM BCRYPT)
+-- ====================================================================
+CREATE TABLE IF NOT EXISTS dashboard_users (
+    id INT AUTO_INCREMENT PRIMARY KEY,
+    username VARCHAR(64) NOT NULL UNIQUE,
+    password_hash VARCHAR(255) NOT NULL,
+    role ENUM('admin', 'auditor') NOT NULL DEFAULT 'auditor',
+    display_name VARCHAR(128) NOT NULL,
+    group_name VARCHAR(64) NOT NULL DEFAULT 'quantri',
+    vlan_id INT NOT NULL DEFAULT 10,
+    email VARCHAR(128) NOT NULL,
+    is_active TINYINT(1) NOT NULL DEFAULT 1,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    INDEX idx_role_active (role, is_active)
+) ENGINE = INNODB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
 

@@ -7,11 +7,11 @@
 {% block content %}
 <div class="stack">
     <!-- TRẠNG THÁI ĐƯỜNG HẦM -->
-    <section class="card">
+    <section class="card is-accent">
         <div class="card-body">
-            <div class="row-between wrap" style="align-items:flex-start;gap:16px;">
-                <div class="row" style="align-items:flex-start;gap:12px;">
-                    <span class="identity-mark" style="border-color:var(--ok);color:var(--ok);">
+            <div class="row-between wrap align-start gap-4">
+                <div class="row align-start gap-3">
+                    <span class="identity-mark is-ok">
                         <svg class="icon icon-xl" aria-hidden="true"><use href="#i-server"/></svg>
                     </span>
                     <div>
@@ -33,10 +33,13 @@
                         <svg class="icon" aria-hidden="true"><use href="#i-lock"/></svg>
                         <span>Đang Kết Nối</span>
                     </button>
-                    <a href="{{ url_for('sso_single_logout') }}" class="btn btn-danger">
-                        <svg class="icon" aria-hidden="true"><use href="#i-power"/></svg>
-                        <span>Ngắt &amp; SLO</span>
-                    </a>
+                    <form method="POST" action="{{ url_for('sso_single_logout') }}" style="display:inline-flex;margin:0;">
+                        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                        <button type="submit" class="btn btn-danger">
+                            <svg class="icon" aria-hidden="true"><use href="#i-power"/></svg>
+                            <span>Ngắt &amp; SLO</span>
+                        </button>
+                    </form>
                 </div>
             </div>
         </div>
@@ -101,7 +104,7 @@
                         <p class="list-sub">Phân định vùng mạng tự động: Gán vào <strong>VLAN {{ user.vlan }} (Nhóm {{ user.group }})</strong></p>
                     </div>
                 </div>
-                <span class="badge">VLAN {{ user.vlan }}</span>
+                <span class="badge badge-info">VLAN {{ user.vlan }}</span>
             </div>
 
             <div class="list-row">

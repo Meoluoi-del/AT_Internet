@@ -1,40 +1,44 @@
-version: '3.8'
-
 services:
   # ====================================================================
-  # 1. THƯ MỤC DANH TÍNH TẬP TRUNG (OPENLDAP)
+  # 1. THƯ MỤC DANH TÍNH TẬP TRUNG (OPENLDAP - CHỈ LDAPS 636)
   # ====================================================================
   nac_ldap:
     build:
       context: ./ldap
     container_name: nac_ldap
-    ports:
-      - "389:389"
+    environment:
+      LDAP_ADMIN_PASSWORD: "${LDAP_ADMIN_PASSWORD}"
+    volumes:
+      - ./certs:/certs:ro
+    expose:
+      - "636"
     networks:
-      - nac-net
+      nac-net:
+        aliases:
+          - ldap.attt.ptit.edu.vn
     restart: unless-stopped
 
   # ====================================================================
-  # 2. CƠ SỞ DỮ LIỆU CHÍNH SÁCH MẠNG & LOG (MARIADB)
+  # 2. CƠ SỞ DỮ LIỆU CHÍNH SÁCH MẠNG & LOG (MARIADB - NỘI BỘ)
   # ====================================================================
   nac_mariadb:
     image: mariadb:10.11
     container_name: nac_mariadb
     environment:
-      MYSQL_ROOT_PASSWORD: "RootPassword123!"
-      MYSQL_DATABASE: "radius"
-      MYSQL_USER: "radius"
-      MYSQL_PASSWORD: "RadPassword123!"
+      MYSQL_ROOT_PASSWORD: "${MYSQL_ROOT_PASSWORD}"
+      MYSQL_DATABASE: "${MYSQL_DATABASE:-radius}"
+      MYSQL_USER: "${MYSQL_USER:-radius}"
+      MYSQL_PASSWORD: "${MYSQL_PASSWORD}"
     volumes:
       - ./sql/init-policy.sql:/docker-entrypoint-initdb.d/init-policy.sql:ro
-    ports:
-      - "3306:3306"
+    expose:
+      - "3306"
     networks:
       - nac-net
     restart: unless-stopped
 
   # ====================================================================
-  # 3. MÁY CHỦ XÁC THỰC AAA & DYNAMIC NAC (FREERADIUS)
+  # 3. MÁY CHỦ XÁC THỰC AAA & DYNAMIC NAC (FREERADIUS + LDAPS)
   # ====================================================================
   nac_radius:
     build:
@@ -43,15 +47,24 @@ services:
     depends_on:
       - nac_ldap
       - nac_mariadb
+    environment:
+      RADIUS_SECRET: "${RADIUS_SECRET}"
+      RADIUS_CLIENT_SUBNET: "${RADIUS_CLIENT_SUBNET:-172.19.0.0/16}"
+      RADIUS_LDAP_PASSWORD: "${RADIUS_LDAP_PASSWORD}"
+      MYSQL_USER: "${MYSQL_USER:-radius}"
+      MYSQL_PASSWORD: "${MYSQL_PASSWORD}"
+      MYSQL_DATABASE: "${MYSQL_DATABASE:-radius}"
+    volumes:
+      - ./certs:/certs:ro
     ports:
-      - "1812:1812/udp"
-      - "1813:1813/udp"
+      - "${RADIUS_BIND_IP:-127.0.0.1}:1812:1812/udp"
+      - "${RADIUS_BIND_IP:-127.0.0.1}:1813:1813/udp"
     networks:
       - nac-net
     restart: unless-stopped
 
   # ====================================================================
-  # 4. BẢNG ĐIỀU KHIỂN QUẢN TRỊ & ACTIVE DEFENSE (FLASK DASHBOARD)
+  # 4. BẢNG ĐIỀU KHIỂN QUẢN TRỊ & ACTIVE DEFENSE (FLASK - NỘI BỘ)
   # ====================================================================
   nac_dashboard:
     build:
@@ -62,19 +75,26 @@ services:
       - nac_mariadb
       - nac_radius
     environment:
-      SECRET_KEY: "ptit-network-security-nac-secret-key-2026"
-      LDAP_HOST: "nac_ldap"
-      LDAP_PORT: 389
-      LDAP_BASE_DN: "dc=attt,dc=ptit,dc=edu,dc=vn"
-      LDAP_BIND_DN: "cn=admin,dc=attt,dc=ptit,dc=edu,dc=vn"
-      LDAP_BIND_PASSWORD: "AdminPassword123!"
+      SECRET_KEY: "${SECRET_KEY}"
+      SESSION_COOKIE_SECURE: "${SESSION_COOKIE_SECURE:-true}"
+      OIDC_ISSUER: "${OIDC_ISSUER:-https://localhost}"
+      LDAP_HOST: "ldap.attt.ptit.edu.vn"
+      LDAP_PORT: "${LDAP_PORT:-636}"
+      LDAP_USE_SSL: "${LDAP_USE_SSL:-true}"
+      LDAP_CA_CERT: "/certs/ca.crt"
+      LDAP_BASE_DN: "${LDAP_BASE_DN:-dc=attt,dc=ptit,dc=edu,dc=vn}"
+      LDAP_BIND_DN: "cn=admin,${LDAP_BASE_DN:-dc=attt,dc=ptit,dc=edu,dc=vn}"
+      LDAP_BIND_PASSWORD: "${LDAP_ADMIN_PASSWORD}"
       DB_HOST: "nac_mariadb"
       DB_PORT: 3306
-      DB_USER: "radius"
-      DB_PASSWORD: "RadPassword123!"
-      DB_NAME: "radius"
-      BRUTEFORCE_THRESHOLD: 6
-      BRUTEFORCE_WINDOW_SECONDS: 180
+      DB_USER: "${MYSQL_USER:-radius}"
+      DB_PASSWORD: "${MYSQL_PASSWORD}"
+      DB_NAME: "${MYSQL_DATABASE:-radius}"
+      DASHBOARD_ADMIN_PASSWORD: "${DASHBOARD_ADMIN_PASSWORD:-}"
+      DASHBOARD_AUDITOR_PASSWORD: "${DASHBOARD_AUDITOR_PASSWORD:-}"
+      ADMIN_IP_WHITELIST: "${ADMIN_IP_WHITELIST:-}"
+      BRUTEFORCE_THRESHOLD: "${BRUTEFORCE_THRESHOLD:-6}"
+      BRUTEFORCE_WINDOW_SECONDS: "${BRUTEFORCE_WINDOW_SECONDS:-180}"
       SMTP_ENABLED: "${SMTP_ENABLED:-false}"
       SMTP_SERVER: "${SMTP_SERVER:-smtp.gmail.com}"
       SMTP_PORT: "${SMTP_PORT:-465}"
@@ -84,10 +104,32 @@ services:
       SMTP_PASSWORD: "${SMTP_PASSWORD:-}"
       SMTP_FROM_EMAIL: "${SMTP_FROM_EMAIL:-}"
       SMTP_FROM_NAME: "${SMTP_FROM_NAME:-Hệ thống Quản lý Mạng PTIT (NAC & IAM)}"
-    ports:
-      - "5000:5000"
+    expose:
+      - "5000"
     volumes:
       - ./dashboard:/app
+      - ./certs:/certs:ro
+    networks:
+      nac-net:
+        aliases:
+          - nac-dashboard
+          - sso.attt.ptit.edu.vn
+    restart: unless-stopped
+
+  # ====================================================================
+  # 5. REVERSE PROXY HTTPS (NGINX - TLS 1.3 + HSTS + CSP)
+  # ====================================================================
+  nac_proxy:
+    image: nginx:1.27-alpine
+    container_name: nac_proxy
+    depends_on:
+      - nac_dashboard
+    ports:
+      - "${HTTP_PORT:-80}:80"
+      - "${HTTPS_PORT:-443}:443"
+    volumes:
+      - ./nginx/default.conf:/etc/nginx/conf.d/default.conf:ro
+      - ./certs:/etc/nginx/certs:ro
     networks:
       - nac-net
     restart: unless-stopped

@@ -5,15 +5,15 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <meta name="color-scheme" content="light">
     <title>Đăng ký tài khoản mới - NAC Central Authentication Portal</title>
-    <link rel="stylesheet" href="{{ url_for('static', filename='css/app.css') }}">
-    <script src="{{ url_for('static', filename='js/ui.js') }}" defer></script>
+    <link rel="stylesheet" href="{{ url_for('static', filename='css/app.css', v='3') }}">
+    <script src="{{ url_for('static', filename='js/ui.js', v='2') }}" defer></script>
 </head>
 <body>
 {% include '_icons.html' %}
 <main class="auth-page">
     <div class="auth-card wide">
         <div class="auth-brand">
-            <span class="auth-mark"><svg class="icon icon-lg" aria-hidden="true"><use href="#i-user-plus"/></svg></span>
+            <span class="auth-mark is-accent"><svg class="icon icon-lg" aria-hidden="true"><use href="#i-user-plus"/></svg></span>
             <div>
                 <h1 class="auth-title">Đăng ký tài khoản mới</h1>
                 <p class="auth-sub">Hệ thống Quản lý Truy cập Mạng &amp; SSO Tập trung</p>
@@ -23,7 +23,7 @@
         {% with messages = get_flashed_messages(with_categories=true) %}
             {% if messages %}
                 {% for category, message in messages %}
-                <div class="alert {% if category == 'danger' %}alert-danger{% elif category == 'warning' %}alert-warn{% elif category == 'success' %}alert-ok{% else %}alert-info{% endif %}" role="status" style="margin-bottom:12px;">
+                <div class="alert {% if category == 'danger' %}alert-danger{% elif category == 'warning' %}alert-warn{% elif category == 'success' %}alert-ok{% else %}alert-info{% endif %} mb-3" role="status">
                     <svg class="icon" aria-hidden="true">
                         <use href="{% if category == 'danger' %}#i-x-circle{% elif category == 'warning' %}#i-alert{% elif category == 'success' %}#i-check-circle{% else %}#i-info{% endif %}"/>
                     </svg>
@@ -34,6 +34,7 @@
         {% endwith %}
 
         <form method="POST" action="{{ url_for('register') }}" class="stack">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
 
             <div class="field">
                 <label class="label" for="regUid">Tên đăng nhập (Username / UID) <span class="req">*</span></label>
@@ -89,7 +90,7 @@
             </div>
 
             <div class="field">
-                <div class="label">
+                <div class="label label-row">
                     <label for="regPassword">Mật khẩu (Password) <span class="req">*</span></label>
                     <span id="pwBadge" class="pw-badge">Chưa nhập</span>
                 </div>
@@ -102,8 +103,8 @@
                     </button>
                 </div>
 
-                <div class="rule-list" style="margin-top:4px;">
-                    <div style="grid-column:1 / -1;display:flex;align-items:center;gap:6px;color:var(--muted-fg);font-size:12px;">
+                <div class="rule-list mt-1">
+                    <div class="rule-head">
                         <svg class="icon icon-sm" aria-hidden="true"><use href="#i-shield-check"/></svg>
                         <span>Chính sách mật khẩu bắt buộc:</span>
                     </div>
@@ -142,7 +143,7 @@
                 </div>
             </div>
 
-            <button type="submit" id="btnSubmitReg" class="btn btn-primary btn-lg btn-block">
+            <button type="submit" id="btnSubmitReg" class="btn btn-accent btn-lg btn-block">
                 <svg class="icon" aria-hidden="true"><use href="#i-user-check"/></svg>
                 <span>Tạo Tài Khoản &amp; Tham Gia Hệ Thống</span>
             </button>

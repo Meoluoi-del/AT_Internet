@@ -29,19 +29,21 @@ from radius_client import (
     ACCT_STATUS_INTERIM_UPDATE
 )
 
+from env_helper import get_radius_secret
+
 RADIUS_HOST = os.environ.get("RADIUS_HOST", "127.0.0.1")
 RADIUS_ACCT_PORT = int(os.environ.get("RADIUS_ACCT_PORT", "1813"))
-RADIUS_SECRET = os.environ.get("RADIUS_SECRET", "testing123")
+RADIUS_SECRET = get_radius_secret()
 DB_HOST = os.environ.get("DB_HOST", "127.0.0.1")
 
 def get_db():
     import pymysql
     return pymysql.connect(
         host=DB_HOST,
-        port=3306,
-        user="radius",
-        password="RadPassword123!",
-        database="radius",
+        port=int(os.environ.get("DB_PORT", "3306")),
+        user=os.environ.get("MYSQL_USER", "radius"),
+        password=os.environ.get("MYSQL_PASSWORD", ""),
+        database=os.environ.get("MYSQL_DATABASE", "radius"),
         cursorclass=pymysql.cursors.DictCursor
     )
 

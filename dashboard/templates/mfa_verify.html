@@ -5,15 +5,15 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <meta name="color-scheme" content="light">
     <title>Xác thực Bước 2 (MFA TOTP) - NAC Central Portal</title>
-    <link rel="stylesheet" href="{{ url_for('static', filename='css/app.css') }}">
-    <script src="{{ url_for('static', filename='js/ui.js') }}" defer></script>
+    <link rel="stylesheet" href="{{ url_for('static', filename='css/app.css', v='3') }}">
+    <script src="{{ url_for('static', filename='js/ui.js', v='2') }}" defer></script>
 </head>
 <body>
 {% include '_icons.html' %}
 <main class="auth-page">
     <div class="auth-card">
         <div class="auth-brand">
-            <span class="auth-mark"><svg class="icon icon-lg" aria-hidden="true"><use href="#i-shield-check"/></svg></span>
+            <span class="auth-mark is-accent"><svg class="icon icon-lg" aria-hidden="true"><use href="#i-shield-check"/></svg></span>
             <div>
                 <h1 class="auth-title">Xác thực đa nhân tố (MFA)</h1>
                 <p class="auth-sub">Bảo vệ Lớp 2: Mã TOTP 6 Chữ Số</p>
@@ -74,13 +74,14 @@
             {% endif %}
 
         <form method="POST" action="{{ url_for('mfa_verify') }}" class="stack">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
 
             <div class="field">
                 <label class="sr-only" for="mfaCode">Mã xác thực TOTP 6 chữ số</label>
                 <input type="text" id="mfaCode" name="code" required maxlength="6" pattern="[0-9]{6}" autofocus placeholder="••••••" class="input code-input mono">
             </div>
 
-            <button type="submit" class="btn btn-primary btn-lg btn-block">
+            <button type="submit" class="btn btn-accent btn-lg btn-block">
                 <span>Xác nhận &amp; Hoàn tất Đăng nhập</span>
                 <svg class="icon" aria-hidden="true"><use href="#i-arrow-right"/></svg>
             </button>

@@ -1,8 +1,9 @@
 import os
+import ssl
 import hashlib
 import base64
 import logging
-from ldap3 import Server, Connection, ALL, SUBTREE, BASE, MODIFY_REPLACE, MODIFY_ADD, MODIFY_DELETE
+from ldap3 import Server, Connection, Tls, ALL, SUBTREE, BASE, MODIFY_REPLACE, MODIFY_ADD, MODIFY_DELETE
 from config import Config
 
 def ssha_hash(password: str) -> str:
@@ -13,7 +14,28 @@ def ssha_hash(password: str) -> str:
 
 class LDAPClient:
     def __init__(self):
-        self.server = Server(Config.LDAP_HOST, port=Config.LDAP_PORT, get_info=ALL)
+        use_ssl = bool(getattr(Config, 'LDAP_USE_SSL', True) or int(Config.LDAP_PORT) == 636)
+        tls_config = None
+        if use_ssl:
+            ca_file = (getattr(Config, 'LDAP_CA_CERT', '') or '').strip()
+            if ca_file and os.path.isfile(ca_file):
+                tls_config = Tls(
+                    ca_certs_file=ca_file,
+                    validate=ssl.CERT_REQUIRED,
+                    version=ssl.PROTOCOL_TLS_CLIENT,
+                )
+            else:
+                tls_config = Tls(
+                    validate=ssl.CERT_REQUIRED,
+                    version=ssl.PROTOCOL_TLS_CLIENT,
+                )
+        self.server = Server(
+            Config.LDAP_HOST,
+            port=Config.LDAP_PORT,
+            use_ssl=use_ssl,
+            tls=tls_config,
+            get_info=ALL,
+        )
         self.base_dn = Config.LDAP_BASE_DN
         self.users_dn = f"ou=users,{self.base_dn}"
         self.groups_dn = f"ou=groups,{self.base_dn}"

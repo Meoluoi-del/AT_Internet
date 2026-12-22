@@ -5,14 +5,14 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <meta name="color-scheme" content="light">
     <title>{{ client.client_name }} - Xác thực SSO Thành công</title>
-    <link rel="stylesheet" href="{{ url_for('static', filename='css/app.css') }}">
-    <script src="{{ url_for('static', filename='js/ui.js') }}" defer></script>
+    <link rel="stylesheet" href="{{ url_for('static', filename='css/app.css', v='3') }}">
+    <script src="{{ url_for('static', filename='js/ui.js', v='2') }}" defer></script>
 </head>
 <body>
 {% include '_icons.html' %}
 {% from '_icons.html' import app_icon_sym %}
-<main class="app-shell" style="max-width:760px;padding-top:32px;">
-    <div class="card">
+<main class="app-shell app-shell-narrow">
+    <div class="card is-accent">
         <div class="card-head" style="padding:14px;">
             <div class="app-brand">
                 <span class="app-mark"><svg class="icon" aria-hidden="true"><use href="{{ app_icon_sym(client.icon_class) }}"/></svg></span>
@@ -61,9 +61,9 @@
                 <div class="code-block" style="user-select:all;color:var(--muted-fg);">{{ token }}</div>
             </div>
 
-            <div class="card-foot" style="margin:0 -14px -14px;padding:11px 14px;">
+            <div class="card-foot" style="margin:0 -16px -16px;">
                 <span class="muted small">Không cần nhập lại mật khẩu nhờ cơ chế SSO tập trung.</span>
-                <a href="{{ url_for('sso_portal') }}" class="btn btn-primary btn-sm">
+                <a href="{{ url_for('sso_portal') }}" class="btn btn-accent btn-sm">
                     <svg class="icon icon-sm" aria-hidden="true"><use href="#i-arrow-left"/></svg>
                     <span>Về Cổng SSO Launchpad</span>
                 </a>

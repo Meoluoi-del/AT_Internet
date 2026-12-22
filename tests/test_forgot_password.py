@@ -10,8 +10,11 @@ import urllib.parse
 import hashlib
 import requests
 from radius_client import send_radius_auth
+from csrf_helper import extract_csrf_token, get_csrf_requests
+from env_helper import get_base_url, get_radius_secret, get_verify_ca
 
-BASE_URL = 'http://127.0.0.1:5000'
+BASE_URL = get_base_url()
+VERIFY_CA = get_verify_ca()
 
 def run_tests():
     print("=" * 72)
@@ -43,7 +46,9 @@ def run_tests():
     # -------------------------------------------------------------------------
     print("\n[BƯỚC 3] Kiểm tra phòng chống dò quét tài khoản (Anti-User Enumeration)...")
     s = requests.Session()
+    csrf_tok = get_csrf_requests(s, f"{BASE_URL}/forgot-password")
     resp_fake = s.post(f"{BASE_URL}/forgot-password", data={
+        "csrf_token": csrf_tok,
         "identifier": "user_khong_he_ton_tai_xyz999"
     })
     assert resp_fake.status_code == 200
@@ -56,7 +61,9 @@ def run_tests():
     # -------------------------------------------------------------------------
     target_user = 'sv_an'
     print(f"\n[BƯỚC 4] Gửi yêu cầu đặt lại mật khẩu cho tài khoản sinh viên '{target_user}'...")
+    csrf_tok = get_csrf_requests(s, f"{BASE_URL}/forgot-password")
     resp_req = s.post(f"{BASE_URL}/forgot-password", data={
+        "csrf_token": csrf_tok,
         "identifier": target_user
     })
     assert resp_req.status_code == 200
@@ -98,8 +105,10 @@ def run_tests():
     # BƯỚC 7: Kiểm tra vi phạm Chính sách mật khẩu mạnh
     # -------------------------------------------------------------------------
     print("\n[BƯỚC 7] Kiểm tra các ràng buộc Chính sách mật khẩu mạnh...")
+    csrf_rp = extract_csrf_token(resp_form.text)
     # 7.1 Mật khẩu xác nhận không khớp
     r_bad1 = s.post(f"{BASE_URL}/reset-password?token={raw_token}", data={
+        "csrf_token": csrf_rp,
         "token": raw_token,
         "new_password": "NewPassword123!",
         "confirm_password": "DifferentPassword123!"
@@ -109,6 +118,7 @@ def run_tests():
 
     # 7.2 Mật khẩu quá ngắn (< 12 ký tự)
     r_bad2 = s.post(f"{BASE_URL}/reset-password?token={raw_token}", data={
+        "csrf_token": csrf_rp,
         "token": raw_token,
         "new_password": "Short1!",
         "confirm_password": "Short1!"
@@ -118,6 +128,7 @@ def run_tests():
 
     # 7.3 Mật khẩu thiếu ký tự đặc biệt
     r_bad3 = s.post(f"{BASE_URL}/reset-password?token={raw_token}", data={
+        "csrf_token": csrf_rp,
         "token": raw_token,
         "new_password": "PasswordWithoutSpecial123",
         "confirm_password": "PasswordWithoutSpecial123"
@@ -131,6 +142,7 @@ def run_tests():
     new_strong_pwd = "P@ssword2026!Updated"
     print(f"\n[BƯỚC 8] Tiến hành đặt lại mật khẩu mới: '{new_strong_pwd}'...")
     resp_success = s.post(f"{BASE_URL}/reset-password?token={raw_token}", data={
+        "csrf_token": csrf_rp,
         "token": raw_token,
         "new_password": new_strong_pwd,
         "confirm_password": new_strong_pwd
@@ -153,12 +165,12 @@ def run_tests():
     # -------------------------------------------------------------------------
     print("\n[BƯỚC 10] Kiểm thử xác thực mạng thực tế bằng FreeRADIUS...")
     # 10.1 Thử mật khẩu cũ -> Phải bị từ chối (Access-Reject)
-    res_old = send_radius_auth('127.0.0.1', 1812, 'testing123', target_user, 'P@ssword123!')
+    res_old = send_radius_auth('127.0.0.1', 1812, get_radius_secret(), target_user, 'P@ssword123!')
     assert res_old['code_name'] == 'Access-Reject', f"Mật khẩu cũ phải bị từ chối, nhận {res_old['code_name']}"
     print(f"  -> PASSED: Mật khẩu CŨ bị FreeRADIUS từ chối chính xác ({res_old['code_name']}).")
 
     # 10.2 Thử mật khẩu MỚI -> Phải được chấp nhận và gán đúng Dynamic VLAN 20
-    res_new = send_radius_auth('127.0.0.1', 1812, 'testing123', target_user, new_strong_pwd)
+    res_new = send_radius_auth('127.0.0.1', 1812, get_radius_secret(), target_user, new_strong_pwd)
     assert res_new['code_name'] == 'Access-Accept', f"Mật khẩu mới phải được chấp nhận, nhận {res_new['code_name']}"
     assert str(res_new['vlan']) == '20', f"Kỳ vọng VLAN 20, nhận {res_new['vlan']}"
     print(f"  -> PASSED: Mật khẩu MỚI xác thực thành công ({res_new['code_name']}), nhận đúng VLAN {res_new['vlan']}!")
@@ -168,16 +180,18 @@ def run_tests():
     # -------------------------------------------------------------------------
     print("\n[BƯỚC 11] Dọn dẹp: Khôi phục lại mật khẩu mặc định (P@ssword123!) cho các kịch bản demo...")
     # Yêu cầu token mới để đổi lại
-    s.post(f"{BASE_URL}/forgot-password", data={"identifier": target_user})
-    resp_clean = s.post(f"{BASE_URL}/forgot-password", data={"identifier": target_user})
+    csrf_clean = get_csrf_requests(s, f"{BASE_URL}/forgot-password")
+    resp_clean = s.post(f"{BASE_URL}/forgot-password", data={"csrf_token": csrf_clean, "identifier": target_user})
     token_clean = resp_clean.text.split('/reset-password?token=')[1].split('"')[0].split("'")[0].split('&')[0]
+    csrf_clean_rp = get_csrf_requests(s, f"{BASE_URL}/reset-password?token={token_clean}")
     s.post(f"{BASE_URL}/reset-password?token={token_clean}", data={
+        "csrf_token": csrf_clean_rp,
         "token": token_clean,
         "new_password": "P@ssword123!",
         "confirm_password": "P@ssword123!"
     })
     # Kiểm tra lại mật khẩu mặc định
-    res_default = send_radius_auth('127.0.0.1', 1812, 'testing123', target_user, 'P@ssword123!')
+    res_default = send_radius_auth('127.0.0.1', 1812, get_radius_secret(), target_user, 'P@ssword123!')
     assert res_default['code_name'] == 'Access-Accept'
     print("  -> PASSED: Đã khôi phục hoàn hảo trạng thái ban đầu của hệ thống!")
 

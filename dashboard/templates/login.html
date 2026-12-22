@@ -5,94 +5,137 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <meta name="color-scheme" content="light">
     <title>Đăng nhập - NAC Central Authentication Portal</title>
-    <link rel="stylesheet" href="{{ url_for('static', filename='css/app.css') }}">
-    <script src="{{ url_for('static', filename='js/ui.js') }}" defer></script>
+    <link rel="stylesheet" href="{{ url_for('static', filename='css/app.css', v='3') }}">
+    <script src="{{ url_for('static', filename='js/ui.js', v='2') }}" defer></script>
 </head>
 <body>
 {% include '_icons.html' %}
 <main class="auth-page">
-    <div class="auth-card">
-        <div class="auth-brand">
-            <span class="auth-mark"><svg class="icon icon-lg" aria-hidden="true"><use href="#i-shield"/></svg></span>
-            <div>
-                <h1 class="brand-name">NAC Control Center</h1>
-                <p class="brand-sub">Hệ thống Quản lý Truy cập Mạng Tập trung</p>
-            </div>
-        </div>
-
-        <h2 class="auth-title" style="font-size:26px;">Đăng nhập</h2>
-        <p class="auth-sub" style="margin-bottom:16px;font-size:14px;">Cổng xác thực tập trung cho tài khoản OpenLDAP và SSO.</p>
-
-        {% with messages = get_flashed_messages(with_categories=true) %}
-            {% if messages %}
-                {% for category, message in messages %}
-                <div class="alert {% if category == 'danger' %}alert-danger{% elif category == 'warning' %}alert-warn{% elif category == 'info' %}alert-info{% else %}alert-ok{% endif %}" role="status" style="margin-bottom:12px;">
-                    <svg class="icon" aria-hidden="true">
-                        <use href="{% if category == 'danger' %}#i-x-circle{% elif category == 'warning' %}#i-alert{% elif category == 'info' %}#i-info{% else %}#i-check-circle{% endif %}"/>
-                    </svg>
-                    <span class="alert-body">{{ message }}</span>
+    <div class="auth-split">
+        <!-- CỘT FORM ĐĂNG NHẬP -->
+        <section class="auth-split-form">
+            <div class="auth-brand">
+                <span class="auth-mark is-accent"><svg class="icon icon-lg" aria-hidden="true"><use href="#i-shield"/></svg></span>
+                <div>
+                    <p class="brand-name">NAC Control Center</p>
+                    <p class="brand-sub">PTITHCM Network Security</p>
                 </div>
-                {% endfor %}
+            </div>
+
+            <h1 class="auth-title">Đăng nhập</h1>
+            <p class="auth-sub mb-4">Cổng xác thực tập trung cho tài khoản OpenLDAP và SSO.</p>
+
+            {% with messages = get_flashed_messages(with_categories=true) %}
+                {% if messages %}
+                    {% for category, message in messages %}
+                    <div class="alert {% if category == 'danger' %}alert-danger{% elif category == 'warning' %}alert-warn{% elif category == 'info' %}alert-info{% else %}alert-ok{% endif %} mb-3" role="status">
+                        <svg class="icon" aria-hidden="true">
+                            <use href="{% if category == 'danger' %}#i-x-circle{% elif category == 'warning' %}#i-alert{% elif category == 'info' %}#i-info{% else %}#i-check-circle{% endif %}"/>
+                        </svg>
+                        <span class="alert-body">{{ message }}</span>
+                    </div>
+                    {% endfor %}
+                {% endif %}
+            {% endwith %}
+
+            {% if is_ip_blocked %}
+            <div class="alert alert-danger mb-3" role="alert">
+                <svg class="icon" aria-hidden="true"><use href="#i-ban"/></svg>
+                <div class="alert-body">
+                    <p class="alert-title">Địa chỉ IP đang bị cách ly / tạm chặn</p>
+                    <p class="alert-sub">
+                        Địa chỉ IP của bạn đang bị chặn{% if blocked_target_user %} do liên quan đến <strong>{{ blocked_target_user }}</strong> bị đưa vào diện cách ly{% else %} do vi phạm bảo mật đăng nhập{% endif %}.
+                    </p>
+                    <p class="alert-sub mono mt-2">
+                        <svg class="icon icon-sm inline-icon" aria-hidden="true"><use href="#i-clock"/></svg>
+                        Thời gian còn lại: ~{{ lock_minutes }} phút
+                    </p>
+                    <p class="hint mt-1">* Mọi yêu cầu đăng nhập từ IP bị chặn đều bị từ chối. Quản trị viên cần mở khóa qua CLI máy chủ (<code class="mono">cli.py unlock-ip</code>) hoặc truy cập từ IP thuộc <code class="mono">ADMIN_IP_WHITELIST</code>.</p>
+                </div>
+            </div>
             {% endif %}
-        {% endwith %}
 
-        {% if is_ip_blocked %}
-        <div class="alert alert-danger" style="margin-bottom:14px;" role="alert">
-            <svg class="icon" aria-hidden="true"><use href="#i-ban"/></svg>
-            <div class="alert-body">
-                <p class="alert-title">Địa chỉ IP đang bị cách ly / tạm chặn</p>
-                <p class="alert-sub">
-                    Địa chỉ IP của bạn đang bị chặn{% if blocked_target_user %} do liên quan đến <strong>{{ blocked_target_user }}</strong> bị đưa vào diện cách ly{% else %} do vi phạm bảo mật đăng nhập{% endif %}.
+            <form method="POST" action="{{ url_for('login') }}" class="stack">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+
+                <div class="field">
+                    <label class="label" for="loginUsername">Tên đăng nhập (Username)</label>
+                    <div class="input-wrap">
+                        <svg class="input-icon icon" aria-hidden="true"><use href="#i-user"/></svg>
+                        <input type="text" id="loginUsername" name="username" required autocomplete="username" class="input has-icon" placeholder="admin, auditor, sv_vinh, gv_nguyen...">
+                    </div>
+                </div>
+
+                <div class="field">
+                    <div class="label label-row">
+                        <label for="loginPassword">Mật khẩu (Password)</label>
+                        <a href="{{ url_for('forgot_password') }}" class="small">Quên mật khẩu?</a>
+                    </div>
+                    <div class="input-wrap">
+                        <svg class="input-icon icon" aria-hidden="true"><use href="#i-lock"/></svg>
+                        <input type="password" id="loginPassword" name="password" required autocomplete="current-password" class="input has-icon has-action" placeholder="••••••••••••">
+                        <button type="button" class="pw-toggle" data-pw-toggle aria-label="Hiện mật khẩu" aria-pressed="false">
+                            <svg class="icon" aria-hidden="true"><use href="#i-eye"/></svg>
+                        </button>
+                    </div>
+                </div>
+
+                <button type="submit" class="btn btn-lg btn-block {% if is_ip_blocked %}btn-danger{% else %}btn-accent{% endif %}">
+                    <span>{% if is_ip_blocked %}Địa chỉ IP đang bị tạm chặn{% else %}Đăng nhập Hệ Thống{% endif %}</span>
+                    <svg class="icon" aria-hidden="true"><use href="#i-arrow-right"/></svg>
+                </button>
+            </form>
+
+            <div class="auth-foot">
+                <p>
+                    Chưa có tài khoản?
+                    <a href="{{ url_for('register') }}" class="fw-600">Tự đăng ký ngay</a>
                 </p>
-                <p class="alert-sub mono" style="margin-top:6px;">
-                    <svg class="icon icon-sm" aria-hidden="true" style="display:inline-block;vertical-align:-2px;"><use href="#i-clock"/></svg>
-                    Thời gian còn lại: ~{{ lock_minutes }} phút
+            </div>
+        </section>
+
+        <!-- CỘT THÔNG TIN BẢO MẬT (NỀN PHẲNG NAVY) -->
+        <aside class="auth-split-aside" aria-label="Thông tin hạ tầng bảo mật">
+            <div>
+                <span class="auth-aside-kicker">
+                    <svg class="icon icon-sm" aria-hidden="true"><use href="#i-shield-check"/></svg>
+                    <span>AAA &amp; OIDC IdP</span>
+                </span>
+                <h2 class="auth-aside-title">Kiểm soát truy cập mạng &amp; Danh tính tập trung</h2>
+                <p class="auth-aside-desc">
+                    Hạ tầng tích hợp xác thực đa tầng giúp phân tách vùng mạng động theo vai trò và phát hiện sớm tấn công dò mật khẩu.
                 </p>
-                <p class="hint" style="margin-top:4px;">* Quyền truy cập thông thường bị từ chối. Chỉ Quản trị viên (Admin) mới có thể đăng nhập để cứu hộ và mở khóa.</p>
-            </div>
-        </div>
-        {% endif %}
 
-        <form method="POST" action="{{ url_for('login') }}" class="stack">
-
-            <div class="field">
-                <label class="label" for="loginUsername">Tên đăng nhập (Username)</label>
-                <div class="input-wrap">
-                    <svg class="input-icon icon" aria-hidden="true"><use href="#i-user"/></svg>
-                    <input type="text" id="loginUsername" name="username" required class="input has-icon" placeholder="admin, auditor, sv_vinh, gv_nguyen...">
+                <div class="auth-feature-list">
+                    <div class="auth-feature">
+                        <span class="auth-feature-icon"><svg class="icon icon-sm" aria-hidden="true"><use href="#i-database"/></svg></span>
+                        <div>
+                            <strong>OpenLDAP &amp; LDAPS 636</strong>
+                            Nguồn danh tính duy nhất (Single Source of Truth) với mật khẩu băm {SSHA}.
+                        </div>
+                    </div>
+                    <div class="auth-feature">
+                        <span class="auth-feature-icon"><svg class="icon icon-sm" aria-hidden="true"><use href="#i-server"/></svg></span>
+                        <div>
+                            <strong>FreeRADIUS Dynamic VLAN</strong>
+                            Tự động gán VLAN 10/20/30 theo nhóm và cô lập VLAN 99 khi vi phạm.
+                        </div>
+                    </div>
+                    <div class="auth-feature">
+                        <span class="auth-feature-icon"><svg class="icon icon-sm" aria-hidden="true"><use href="#i-key"/></svg></span>
+                        <div>
+                            <strong>SSO / Single Logout (RS256)</strong>
+                            Đăng nhập 1 lần cho QLĐT, E-Library, VPN, Webmail; hỗ trợ MFA TOTP.
+                        </div>
+                    </div>
                 </div>
             </div>
 
-            <div class="field">
-                <div class="label">
-                    <label for="loginPassword">Mật khẩu (Password)</label>
-                    <a href="{{ url_for('forgot_password') }}" class="small">Quên mật khẩu?</a>
-                </div>
-                <div class="input-wrap">
-                    <svg class="input-icon icon" aria-hidden="true"><use href="#i-lock"/></svg>
-                    <input type="password" id="loginPassword" name="password" required class="input has-icon has-action" placeholder="••••••••••••">
-                    <button type="button" class="pw-toggle" data-pw-toggle aria-label="Hiện mật khẩu" aria-pressed="false">
-                        <svg class="icon" aria-hidden="true"><use href="#i-eye"/></svg>
-                    </button>
-                </div>
-            </div>
-
-            <button type="submit" class="btn btn-lg btn-block {% if is_ip_blocked %}btn-danger{% else %}btn-primary{% endif %}">
-                <span>{% if is_ip_blocked %}Đăng nhập (IP đang bị chặn / cứu hộ Admin){% else %}Đăng nhập Hệ Thống{% endif %}</span>
-                <svg class="icon" aria-hidden="true"><use href="#i-arrow-right"/></svg>
-            </button>
-        </form>
-
-        <div class="auth-foot" style="font-size:12.5px;">
-            <p>
-                Chưa có tài khoản?
-                <a href="{{ url_for('register') }}" style="font-weight:600;">Tự đăng ký ngay</a>
+            <p class="auth-aside-foot">
+                dc=attt,dc=ptit,dc=edu,dc=vn<br>
+                HttpOnly Session &bull; CSRF Protected &bull; TLS 1.3
             </p>
-            <p style="margin-top:10px;font-family:var(--mono);font-size:12px;">
-                <svg class="icon icon-sm" aria-hidden="true" style="display:inline-block;vertical-align:-2px;"><use href="#i-shield-check"/></svg>
-                Hệ thống Quản lý Truy cập Mạng Tập trung (NAC) &amp; Cổng Single Sign-On (SSO).
-            </p>
-        </div>
+        </aside>
     </div>
 </main>
 </body>

@@ -1,0 +1,43 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="color-scheme" content="light">
+    <title>Xác nhận Đăng xuất (OIDC SLO) - NAC Central Portal</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='css/app.css', v='3') }}">
+</head>
+<body>
+{% include '_icons.html' %}
+<main class="auth-page">
+    <div class="auth-card">
+        <div class="auth-brand">
+            <span class="auth-mark"><svg class="icon icon-lg" aria-hidden="true"><use href="#i-power"/></svg></span>
+            <div>
+                <h1 class="auth-title">Xác nhận Đăng xuất (SLO)</h1>
+                <p class="auth-sub">OpenID Connect RP-Initiated Logout</p>
+            </div>
+        </div>
+
+        <p class="muted small" style="margin-bottom:16px;">
+            Bạn đang yêu cầu đăng xuất tài khoản <strong class="mono">{{ username }}</strong>
+            {% if client_id %}từ ứng dụng <strong class="mono">{{ client_id }}</strong>{% endif %}.
+            Vui lòng xác nhận để hoàn tất Single Logout an toàn (chống Logout CSRF).
+        </p>
+
+        <form method="POST" action="{{ url_for('oauth_logout') }}" class="stack">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            {% if client_id %}<input type="hidden" name="client_id" value="{{ client_id }}">{% endif %}
+            {% if post_logout_redirect_uri %}<input type="hidden" name="post_logout_redirect_uri" value="{{ post_logout_redirect_uri }}">{% endif %}
+            {% if revoke_all %}<input type="hidden" name="all" value="1">{% endif %}
+
+            <button type="submit" class="btn btn-danger btn-lg btn-block">
+                <svg class="icon" aria-hidden="true"><use href="#i-power"/></svg>
+                <span>Xác nhận Đăng xuất (SLO)</span>
+            </button>
+            <a href="{{ url_for('sso_portal') }}" class="btn btn-block">Hủy bỏ &amp; Quay lại Cổng SSO</a>
+        </form>
+    </div>
+</main>
+</body>
+</html>

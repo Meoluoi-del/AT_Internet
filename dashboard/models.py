@@ -1,8 +1,16 @@
 import hashlib
+import logging
+import secrets
 from datetime import datetime
+try:
+    import bcrypt
+except ImportError:
+    bcrypt = None
 import pymysql
 from pymysql.cursors import DictCursor
 from config import Config
+
+logger = logging.getLogger(__name__)
 
 def get_db_connection():
     return pymysql.connect(
@@ -1162,5 +1170,256 @@ class DBManager:
                 """, (token_id,))
                 conn.commit()
                 return True
+        finally:
+            conn.close()
+
+    # ====================================================================
+    # QUẢN LÝ TÀI KHOẢN QUẢN TRỊ DASHBOARD (BẢNG dashboard_users + BCRYPT)
+    # ====================================================================
+    @staticmethod
+    def hash_dashboard_password(plaintext: str) -> str:
+        """Băm mật khẩu tài khoản quản trị bằng bcrypt (có salt ngẫu nhiên, cost >= 12)."""
+        if bcrypt is None:
+            raise RuntimeError("Thiếu thư viện 'bcrypt'. Vui lòng cài đặt bằng: pip install bcrypt")
+        if not plaintext or not isinstance(plaintext, str):
+            raise ValueError("Mật khẩu không được để trống.")
+        raw = plaintext.encode('utf-8')
+        if len(raw) > 72:
+            raise ValueError("Mật khẩu vượt quá giới hạn 72 byte của thuật toán bcrypt.")
+        rounds = max(10, int(getattr(Config, 'BCRYPT_ROUNDS', 12)))
+        return bcrypt.hashpw(raw, bcrypt.gensalt(rounds=rounds)).decode('utf-8')
+
+    @staticmethod
+    def verify_dashboard_password(plaintext: str, password_hash: str) -> bool:
+        """Xác thực mật khẩu bằng bcrypt.checkpw() (chống timing attack, không so sánh ==)."""
+        if bcrypt is None:
+            raise RuntimeError("Thiếu thư viện 'bcrypt'. Vui lòng cài đặt bằng: pip install bcrypt")
+        if not plaintext or not password_hash or not isinstance(plaintext, str) or not isinstance(password_hash, str):
+            return False
+        raw = plaintext.encode('utf-8')
+        if len(raw) > 72:
+            return False
+        try:
+            return bcrypt.checkpw(raw, password_hash.encode('utf-8'))
+        except (ValueError, TypeError):
+            return False
+
+    @staticmethod
+    def ensure_dashboard_users_table():
+        """Đảm bảo bảng dashboard_users tồn tại trong MariaDB (tương thích DB đã khởi tạo trước đó)."""
+        conn = get_db_connection()
+        try:
+            with conn.cursor() as cursor:
+                cursor.execute("""
+                    CREATE TABLE IF NOT EXISTS dashboard_users (
+                        id INT AUTO_INCREMENT PRIMARY KEY,
+                        username VARCHAR(64) NOT NULL UNIQUE,
+                        password_hash VARCHAR(255) NOT NULL,
+                        role ENUM('admin', 'auditor') NOT NULL DEFAULT 'auditor',
+                        display_name VARCHAR(128) NOT NULL,
+                        group_name VARCHAR(64) NOT NULL DEFAULT 'quantri',
+                        vlan_id INT NOT NULL DEFAULT 10,
+                        email VARCHAR(128) NOT NULL,
+                        is_active TINYINT(1) NOT NULL DEFAULT 1,
+                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+                        INDEX idx_role_active (role, is_active)
+                    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+                """)
+        finally:
+            conn.close()
+
+    @staticmethod
+    def get_dashboard_user(username: str, include_inactive: bool = False) -> dict:
+        """Lấy thông tin tài khoản quản trị/kiểm toán từ MariaDB (không trả về password_hash)."""
+        if not username or not isinstance(username, str):
+            return None
+        conn = get_db_connection()
+        try:
+            with conn.cursor() as cursor:
+                if include_inactive:
+                    cursor.execute("""
+                        SELECT id, username, role, display_name, group_name, vlan_id, email, is_active, created_at, updated_at
+                        FROM dashboard_users
+                        WHERE username = %s
+                    """, (username.strip(),))
+                else:
+                    cursor.execute("""
+                        SELECT id, username, role, display_name, group_name, vlan_id, email, is_active, created_at, updated_at
+                        FROM dashboard_users
+                        WHERE username = %s AND is_active = 1
+                    """, (username.strip(),))
+                return cursor.fetchone()
+        finally:
+            conn.close()
+
+    @staticmethod
+    def list_dashboard_users() -> list:
+        """Liệt kê tất cả tài khoản quản trị trong dashboard_users (ẩn password_hash)."""
+        conn = get_db_connection()
+        try:
+            with conn.cursor() as cursor:
+                cursor.execute("""
+                    SELECT id, username, role, display_name, group_name, vlan_id, email, is_active, created_at, updated_at
+                    FROM dashboard_users
+                    ORDER BY id ASC
+                """)
+                return cursor.fetchall()
+        finally:
+            conn.close()
+
+    @staticmethod
+    def verify_dashboard_user_credentials(username: str, password: str) -> dict:
+        """Xác thực tài khoản quản trị/kiểm toán trong dashboard_users bằng bcrypt.checkpw()."""
+        if not username or not password:
+            return None
+        conn = get_db_connection()
+        try:
+            with conn.cursor() as cursor:
+                cursor.execute("""
+                    SELECT id, username, password_hash, role, display_name, group_name, vlan_id, email, is_active
+                    FROM dashboard_users
+                    WHERE username = %s AND is_active = 1
+                """, (username.strip(),))
+                row = cursor.fetchone()
+                if not row:
+                    return None
+                if not DBManager.verify_dashboard_password(password, row.get('password_hash', '')):
+                    return None
+                row.pop('password_hash', None)
+                return row
+        finally:
+            conn.close()
+
+    @staticmethod
+    def create_dashboard_user(
+        username: str,
+        password: str,
+        role: str,
+        display_name: str,
+        group_name: str = 'quantri',
+        vlan_id: int = 10,
+        email: str = ''
+    ) -> bool:
+        """Tạo mới tài khoản quản trị/kiểm toán với mật khẩu băm bcrypt (chỉ chèn nếu chưa tồn tại)."""
+        username = (username or '').strip()
+        if not username or role not in ('admin', 'auditor'):
+            raise ValueError("Username hoặc role (admin/auditor) không hợp lệ.")
+        pw_hash = DBManager.hash_dashboard_password(password)
+        final_email = (email or '').strip() or f"{username}@ptit.edu.vn"
+        conn = get_db_connection()
+        try:
+            with conn.cursor() as cursor:
+                cursor.execute("""
+                    INSERT IGNORE INTO dashboard_users
+                        (username, password_hash, role, display_name, group_name, vlan_id, email, is_active)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, 1)
+                """, (username, pw_hash, role, display_name, group_name, int(vlan_id), final_email))
+                return cursor.rowcount > 0
+        finally:
+            conn.close()
+
+    @staticmethod
+    def update_dashboard_user_password(username: str, new_password: str) -> bool:
+        """Cập nhật mật khẩu mới (băm bcrypt) cho tài khoản quản trị/kiểm toán."""
+        pw_hash = DBManager.hash_dashboard_password(new_password)
+        conn = get_db_connection()
+        try:
+            with conn.cursor() as cursor:
+                cursor.execute("""
+                    UPDATE dashboard_users
+                    SET password_hash = %s
+                    WHERE username = %s
+                """, (pw_hash, username.strip()))
+                return cursor.rowcount > 0
+        finally:
+            conn.close()
+
+    @staticmethod
+    def seed_dashboard_users_once():
+        """
+        Khởi tạo 1 lần duy nhất tài khoản admin và auditor vào bảng dashboard_users:
+        - Đọc mật khẩu khởi tạo từ biến môi trường (.env), KHÔNG hardcode plaintext trong code.
+        - Nếu tài khoản đã tồn tại trong MariaDB -> tuyệt đối KHÔNG ghi đè mật khẩu hiện có.
+        - Nếu chưa tồn tại và biến môi trường trống -> tự sinh mật khẩu ngẫu nhiên mạnh 1 lần.
+        """
+        DBManager.ensure_dashboard_users_table()
+        seed_specs = [
+            {
+                'username': 'admin',
+                'init_password': getattr(Config, 'DASHBOARD_ADMIN_PASSWORD', ''),
+                'role': 'admin',
+                'display_name': 'Quản Trị Viên Toàn Quyền',
+                'group_name': 'quantri',
+                'vlan_id': 10,
+                'email': 'admin@ptit.edu.vn',
+            },
+            {
+                'username': 'auditor',
+                'init_password': getattr(Config, 'DASHBOARD_AUDITOR_PASSWORD', ''),
+                'role': 'auditor',
+                'display_name': 'Cán Bộ Kiểm Toán An Toàn',
+                'group_name': 'giangvien',
+                'vlan_id': 30,
+                'email': 'auditor@ptit.edu.vn',
+            },
+        ]
+
+        for spec in seed_specs:
+            existing = DBManager.get_dashboard_user(spec['username'], include_inactive=True)
+            if existing:
+                continue
+
+            raw_pw = (spec['init_password'] or '').strip()
+            generated = False
+            if not raw_pw:
+                raw_pw = secrets.token_urlsafe(18) + "!A1a"
+                generated = True
+
+            inserted = DBManager.create_dashboard_user(
+                username=spec['username'],
+                password=raw_pw,
+                role=spec['role'],
+                display_name=spec['display_name'],
+                group_name=spec['group_name'],
+                vlan_id=spec['vlan_id'],
+                email=spec['email'],
+            )
+            if inserted:
+                if generated:
+                    logger.warning(
+                        "[INIT] Không có mật khẩu khởi tạo trong .env cho '%s'. "
+                        "Đã tự sinh mật khẩu ngẫu nhiên 1 lần (hãy đổi qua cli.py reset-password): %s",
+                        spec['username'], raw_pw
+                    )
+                else:
+                    logger.info("[INIT] Đã seed tài khoản '%s' (%s) vào bảng dashboard_users với bcrypt.", spec['username'], spec['role'])
+
+    @staticmethod
+    def unlock_dashboard_ip(ip_address: str = None, unlock_all: bool = False) -> int:
+        """Mở khóa địa chỉ IP bị tạm chặn đăng nhập Dashboard (dùng cho CLI cứu hộ)."""
+        conn = get_db_connection()
+        try:
+            with conn.cursor() as cursor:
+                if unlock_all:
+                    cursor.execute("DELETE FROM dashboard_ip_lockouts")
+                    return cursor.rowcount
+                if not ip_address:
+                    return 0
+                cursor.execute("DELETE FROM dashboard_ip_lockouts WHERE ip_address = %s", (ip_address.strip(),))
+                return cursor.rowcount
+        finally:
+            conn.close()
+
+    @staticmethod
+    def unlock_dashboard_account(username: str) -> int:
+        """Mở khóa tài khoản Dashboard bị khóa đăng nhập sai nhiều lần (dùng cho CLI cứu hộ)."""
+        if not username:
+            return 0
+        conn = get_db_connection()
+        try:
+            with conn.cursor() as cursor:
+                cursor.execute("DELETE FROM dashboard_account_lockouts WHERE username = %s", (username.strip(),))
+                return cursor.rowcount
         finally:
             conn.close()

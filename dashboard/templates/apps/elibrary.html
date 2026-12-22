@@ -7,27 +7,27 @@
 {% block content %}
 <div class="stack">
     <!-- BANNER THƯ VIỆN -->
-    <section class="card">
+    <section class="card is-accent">
         <div class="card-body">
-            <div class="row-between wrap" style="align-items:flex-start;gap:16px;">
+            <div class="row-between wrap align-start gap-4">
                 <div class="grow" style="min-width:280px;">
-                    <div class="row" style="align-items:flex-start;gap:10px;">
-                        <span class="app-mark" style="width:40px;height:40px;">
+                    <div class="row align-start gap-3">
+                        <span class="app-mark is-lg">
                             <svg class="icon icon-lg" aria-hidden="true"><use href="#i-book-open"/></svg>
                         </span>
                         <div>
                             <h2 class="page-title" style="font-size:18px;">Kho Tài liệu Số chuyên ngành An toàn Thông tin</h2>
-                            <p class="muted small" style="margin-top:2px;">Tra cứu giáo trình, bài báo khoa học IEEE, tiêu chuẩn NIST và đồ án tốt nghiệp xuất sắc</p>
+                            <p class="muted small mt-1">Tra cứu giáo trình, bài báo khoa học IEEE, tiêu chuẩn NIST và đồ án tốt nghiệp xuất sắc</p>
                         </div>
                     </div>
 
-                    <div class="row" style="margin-top:12px;align-items:stretch;">
+                    <div class="row mt-3 align-stretch">
                         <div class="input-wrap grow">
                             <label class="sr-only" for="librarySearch">Tìm kiếm tài liệu số</label>
                             <svg class="input-icon icon" aria-hidden="true"><use href="#i-search"/></svg>
                             <input type="text" id="librarySearch" placeholder="Tìm kiếm giáo trình, luận văn, mã tài liệu (VD: 802.1X, Cryptography, Radius)..." class="input has-icon mono">
                         </div>
-                        <button type="button" class="btn btn-primary" style="margin-left:8px;">Tìm kiếm</button>
+                        <button type="button" class="btn btn-accent">Tìm kiếm</button>
                     </div>
                 </div>
 
@@ -72,17 +72,17 @@
         <div class="catalog-grid">
             <article class="card catalog-card">
                 <div class="card-head">
-                    <span class="badge">Giáo trình chính</span>
+                    <span class="badge badge-info">Giáo trình chính</span>
                     <span class="muted small mono">Mã: ATTT-2026-01</span>
                 </div>
-                <div>
+                <div class="catalog-card-body">
                     <h4 class="book-title">Kiến trúc Kiểm soát Truy cập Mạng Doanh nghiệp (IEEE 802.1X &amp; RADIUS AAA)</h4>
-                    <p class="book-meta" style="margin-top:4px;">Tác giả: GS.TS. Nguyễn Hữu Dũng | NXB Thông tin &amp; Truyền thông | 2026</p>
-                    <p class="book-meta mono" style="margin-top:6px;">Định dạng: <strong>PDF (18.4 MB)</strong> | Số trang: <strong>380 trang</strong></p>
+                    <p class="book-meta mt-1">Tác giả: GS.TS. Nguyễn Hữu Dũng | NXB Thông tin &amp; Truyền thông | 2026</p>
+                    <p class="book-meta mono mt-2">Định dạng: <strong>PDF (18.4 MB)</strong> | Số trang: <strong>380 trang</strong></p>
                 </div>
-                <div class="card-foot" style="margin:0 -14px -14px;padding:10px 14px;">
+                <div class="card-foot">
                     <span class="status status-ok">Đã cấp phép (VLAN {{ user.vlan }})</span>
-                    <button type="button" class="btn btn-primary btn-sm">
+                    <button type="button" class="btn btn-accent btn-sm">
                         <svg class="icon icon-sm" aria-hidden="true"><use href="#i-download"/></svg>
                         <span>Tải về</span>
                     </button>
@@ -94,12 +94,12 @@
                     <span class="badge">Tiêu chuẩn quốc tế</span>
                     <span class="muted small mono">Mã: NIST-SP-800</span>
                 </div>
-                <div>
+                <div class="catalog-card-body">
                     <h4 class="book-title">NIST SP 800-207: Zero Trust Architecture &amp; Dynamic VLAN Segmentation</h4>
-                    <p class="book-meta" style="margin-top:4px;">National Institute of Standards and Technology (NIST) Special Publication</p>
-                    <p class="book-meta mono" style="margin-top:6px;">Định dạng: <strong>PDF (8.2 MB)</strong> | Ngôn ngữ: <strong>Tiếng Anh</strong></p>
+                    <p class="book-meta mt-1">National Institute of Standards and Technology (NIST) Special Publication</p>
+                    <p class="book-meta mono mt-2">Định dạng: <strong>PDF (8.2 MB)</strong> | Ngôn ngữ: <strong>Tiếng Anh</strong></p>
                 </div>
-                <div class="card-foot" style="margin:0 -14px -14px;padding:10px 14px;">
+                <div class="card-foot">
                     <span class="status status-ok">Tự do đọc trực tuyến</span>
                     <button type="button" class="btn btn-sm">
                         <svg class="icon icon-sm" aria-hidden="true"><use href="#i-eye"/></svg>
@@ -110,17 +110,17 @@
 
             <article class="card catalog-card">
                 <div class="card-head">
-                    <span class="badge">Đồ án xuất sắc</span>
+                    <span class="badge badge-ok">Đồ án xuất sắc</span>
                     <span class="muted small mono">Mã: D22-LVTN-09</span>
                 </div>
-                <div>
+                <div class="catalog-card-body">
                     <h4 class="book-title">Thiết kế &amp; Triển khai Hệ thống Single Sign-On OIDC kết hợp Phòng chống Active Defense</h4>
-                    <p class="book-meta" style="margin-top:4px;">Sinh viên: Nhóm Nghiên cứu An toàn Mạng PTIT | GVHD: TS. Nguyễn Văn Tuấn</p>
-                    <p class="book-meta mono" style="margin-top:6px;">Định dạng: <strong>PDF + Source Code</strong> | Điểm: <strong>9.8 / 10</strong></p>
+                    <p class="book-meta mt-1">Sinh viên: Nhóm Nghiên cứu An toàn Mạng PTIT | GVHD: TS. Nguyễn Văn Tuấn</p>
+                    <p class="book-meta mono mt-2">Định dạng: <strong>PDF + Source Code</strong> | Điểm: <strong>9.8 / 10</strong></p>
                 </div>
-                <div class="card-foot" style="margin:0 -14px -14px;padding:10px 14px;">
+                <div class="card-foot">
                     <span class="status status-ok">Học liệu mở</span>
-                    <button type="button" class="btn btn-primary btn-sm">
+                    <button type="button" class="btn btn-accent btn-sm">
                         <svg class="icon icon-sm" aria-hidden="true"><use href="#i-download"/></svg>
                         <span>Tải về</span>
                     </button>

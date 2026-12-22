@@ -1,9 +1,11 @@
 import urllib.request
 import urllib.parse
+import http.cookiejar
 import json
 import time
 import os
 import sys
+from csrf_helper import extract_csrf_token, get_csrf_urllib
 
 # Add project root to sys.path
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..', 'dashboard')))
@@ -26,21 +28,22 @@ def test_mfa_security():
     print("[1] Đã khởi tạo trạng thái sạch cho tài khoản 'admin' với MFA kích hoạt.")
 
     # 2. Đăng nhập Bước 1: user + pass
-    req0 = urllib.request.urlopen('http://127.0.0.1:5000/login')
-    login_url = req0.geturl()
-    sid = login_url.split('sid=')[1].split('&')[0] if 'sid=' in login_url else ''
+    cj1 = http.cookiejar.CookieJar()
+    opener1 = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cj1))
+    csrf_login1 = get_csrf_urllib(opener1, 'http://127.0.0.1:5000/login')
 
-    login_data = urllib.parse.urlencode({'username': 'admin', 'password': 'AdminPassword123!', 'sid': sid}).encode()
-    req1 = urllib.request.Request(f'http://127.0.0.1:5000/login?sid={sid}', data=login_data)
-    resp1 = urllib.request.urlopen(req1)
+    login_data = urllib.parse.urlencode({'csrf_token': csrf_login1, 'username': 'admin', 'password': 'AdminPassword123!'}).encode()
+    req1 = urllib.request.Request('http://127.0.0.1:5000/login', data=login_data)
+    resp1 = opener1.open(req1)
+    mfa_csrf1 = extract_csrf_token(resp1.read().decode('utf-8'))
     print("[2] Bước 1 (Mật khẩu đúng) -> Chuyển hướng sang MFA Step 2 thành công.")
 
     # 3. Test mã OTP hợp lệ
     current_otp = get_totp_code(secret)
     print(f"[*] Mã OTP hợp lệ sinh ra: {current_otp}")
-    mfa_data = urllib.parse.urlencode({'code': current_otp, 'sid': sid}).encode()
-    req2 = urllib.request.Request(f'http://127.0.0.1:5000/mfa/verify?sid={sid}', data=mfa_data)
-    resp2 = urllib.request.urlopen(req2)
+    mfa_data = urllib.parse.urlencode({'csrf_token': mfa_csrf1, 'code': current_otp}).encode()
+    req2 = urllib.request.Request('http://127.0.0.1:5000/mfa/verify', data=mfa_data)
+    resp2 = opener1.open(req2)
     content2 = resp2.read().decode('utf-8')
     assert 'Chào mừng' in content2 or 'TỔNG QUAN' in content2 or resp2.geturl().endswith(':5000/') or 'sid=' in resp2.geturl()
     print("[3] Xác thực OTP thành công lần đầu.")
@@ -53,14 +56,17 @@ def test_mfa_security():
     # 4. TEST CHỐNG DÙNG LẠI MÃ (ANTI-REPLAY ATTACK):
     # Tạo phiên đăng nhập mới và thử gửi lại CHÍNH MÃ current_otp vừa dùng
     print("\n--- TEST 1: CHỐNG DÙNG LẠI MÃ OTP (REPLAY ATTACK) ---")
-    req3 = urllib.request.urlopen('http://127.0.0.1:5000/login')
-    sid2 = req3.geturl().split('sid=')[1].split('&')[0]
-    login_data2 = urllib.parse.urlencode({'username': 'admin', 'password': 'AdminPassword123!', 'sid': sid2}).encode()
-    urllib.request.urlopen(urllib.request.Request(f'http://127.0.0.1:5000/login?sid={sid2}', data=login_data2))
+    cj2 = http.cookiejar.CookieJar()
+    opener2 = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cj2))
+    csrf_login2 = get_csrf_urllib(opener2, 'http://127.0.0.1:5000/login')
+    login_data2 = urllib.parse.urlencode({'csrf_token': csrf_login2, 'username': 'admin', 'password': 'AdminPassword123!'}).encode()
+    resp_step1_2 = opener2.open(urllib.request.Request('http://127.0.0.1:5000/login', data=login_data2))
+    mfa_csrf2 = extract_csrf_token(resp_step1_2.read().decode('utf-8'))
 
     # Gửi lại mã current_otp (Replay)
-    req4 = urllib.request.Request(f'http://127.0.0.1:5000/mfa/verify?sid={sid2}', data=mfa_data)
-    resp4 = urllib.request.urlopen(req4)
+    mfa_replay_data = urllib.parse.urlencode({'csrf_token': mfa_csrf2, 'code': current_otp}).encode()
+    req4 = urllib.request.Request('http://127.0.0.1:5000/mfa/verify', data=mfa_replay_data)
+    resp4 = opener2.open(req4)
     content4 = resp4.read().decode('utf-8')
     is_replay_blocked = 'đã được sử dụng' in content4
     print(f"[*] Gửi lại mã OTP '{current_otp}' trong cùng chu kỳ 30s...")
@@ -71,26 +77,26 @@ def test_mfa_security():
     print("\n--- TEST 2: GIỚI HẠN NHẬP SAI OTP (LOCKOUT 10 PHÚT KHI SAI 3 LẦN) ---")
     
     # Lần 1: Sai
-    fail_data1 = urllib.parse.urlencode({'code': '000000', 'sid': sid2}).encode()
-    resp_f1 = urllib.request.urlopen(urllib.request.Request(f'http://127.0.0.1:5000/mfa/verify?sid={sid2}', data=fail_data1)).read().decode('utf-8')
+    fail_data1 = urllib.parse.urlencode({'csrf_token': mfa_csrf2, 'code': '000000'}).encode()
+    resp_f1 = opener2.open(urllib.request.Request('http://127.0.0.1:5000/mfa/verify', data=fail_data1)).read().decode('utf-8')
     assert 'Còn 2 lần thử' in resp_f1 or '2 lần thử' in resp_f1
     print("[*] Lần 1 (Nhập sai 000000) -> Cảnh báo còn 2 lần thử.")
 
     # Lần 2: Sai
-    fail_data2 = urllib.parse.urlencode({'code': '111111', 'sid': sid2}).encode()
-    resp_f2 = urllib.request.urlopen(urllib.request.Request(f'http://127.0.0.1:5000/mfa/verify?sid={sid2}', data=fail_data2)).read().decode('utf-8')
+    fail_data2 = urllib.parse.urlencode({'csrf_token': mfa_csrf2, 'code': '111111'}).encode()
+    resp_f2 = opener2.open(urllib.request.Request('http://127.0.0.1:5000/mfa/verify', data=fail_data2)).read().decode('utf-8')
     assert 'Còn 1 lần thử' in resp_f2 or '1 lần thử' in resp_f2
     print("[*] Lần 2 (Nhập sai 111111) -> Cảnh báo còn 1 lần thử.")
 
     # Lần 3: Sai -> Kích hoạt khóa 10 phút!
-    fail_data3 = urllib.parse.urlencode({'code': '222222', 'sid': sid2}).encode()
-    resp_f3 = urllib.request.urlopen(urllib.request.Request(f'http://127.0.0.1:5000/mfa/verify?sid={sid2}', data=fail_data3)).read().decode('utf-8')
+    fail_data3 = urllib.parse.urlencode({'csrf_token': mfa_csrf2, 'code': '222222'}).encode()
+    resp_f3 = opener2.open(urllib.request.Request('http://127.0.0.1:5000/mfa/verify', data=fail_data3)).read().decode('utf-8')
     assert '10 phút' in resp_f3 or 'tạm khóa' in resp_f3
     print("[*] Lần 3 (Nhập sai 222222) -> TÀI KHOẢN ĐÃ BỊ KHÓA 10 PHÚT!")
 
     # Lần 4: Thử nhập lại khi đang bị khóa
     print("\n[*] Lần 4 (Cố tình nhập tiếp khi đang bị khóa)...")
-    resp_f4 = urllib.request.urlopen(urllib.request.Request(f'http://127.0.0.1:5000/mfa/verify?sid={sid2}', data=fail_data3)).read().decode('utf-8')
+    resp_f4 = opener2.open(urllib.request.Request('http://127.0.0.1:5000/mfa/verify', data=fail_data3)).read().decode('utf-8')
     assert 'tạm khóa' in resp_f4
     print("[=>] Bị từ chối ngay lập tức, hiển thị giao diện khóa với thời gian còn lại.")
 

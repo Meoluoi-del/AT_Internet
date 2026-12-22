@@ -18,6 +18,7 @@ import urllib.parse
 import requests
 import pymysql
 from pymysql.cursors import DictCursor
+from csrf_helper import extract_csrf_token, get_csrf_requests
 
 BASE_URL = os.environ.get("TEST_BASE_URL", "http://127.0.0.1:5000")
 DB_HOST = os.environ.get("DB_HOST", "127.0.0.1")
@@ -47,7 +48,8 @@ def assert_cookie_attrs(resp, cookie_name="nac_session_sid"):
 
 
 def login_session(sess, username, password, extra_data=None, query=""):
-    data = {"username": username, "password": password}
+    csrf_tok = get_csrf_requests(sess, f"{BASE_URL}/login")
+    data = {"username": username, "password": password, "csrf_token": csrf_tok}
     if extra_data:
         data.update(extra_data)
     return sess.post(f"{BASE_URL}/login{query}", data=data, allow_redirects=False)
@@ -71,7 +73,13 @@ def main():
     s1 = requests.Session()
     attacker_sid = "attacker_fixed_sid_" + secrets.token_hex(12)
     s1.cookies.set("nac_session_sid", attacker_sid, domain="127.0.0.1", path="/")
-    r_login = login_session(s1, ADMIN_USER, ADMIN_PASS, extra_data={"sid": attacker_sid}, query=f"?sid={attacker_sid}")
+    csrf_fix = get_csrf_requests(s1, f"{BASE_URL}/login")
+    s1.cookies.set("nac_session_sid", attacker_sid, domain="127.0.0.1", path="/")
+    r_login = s1.post(
+        f"{BASE_URL}/login?sid={attacker_sid}",
+        data={"username": ADMIN_USER, "password": ADMIN_PASS, "sid": attacker_sid, "csrf_token": csrf_fix},
+        allow_redirects=False
+    )
     assert r_login.status_code == 302, f"Login admin thất bại: {r_login.status_code}"
     assert "sid=" not in r_login.headers.get("Location", ""), "Redirect sau login không được chứa ?sid="
     assert_cookie_attrs(r_login)
@@ -156,13 +164,15 @@ def main():
     assert login_session(sa, ADMIN_USER, ADMIN_PASS).status_code == 302
     assert login_session(sb, ADMIN_USER, ADMIN_PASS).status_code == 302
     assert sa.cookies.get("nac_session_sid") != sb.cookies.get("nac_session_sid")
-    sa.get(f"{BASE_URL}/logout", allow_redirects=False)
+    csrf_sa = get_csrf_requests(sa, f"{BASE_URL}/")
+    sa.post(f"{BASE_URL}/logout", data={"csrf_token": csrf_sa}, allow_redirects=False)
     assert sa.get(f"{BASE_URL}/", allow_redirects=False).status_code == 302
     assert sb.get(f"{BASE_URL}/", allow_redirects=False).status_code == 200
     # Now re-login sa and trigger logout-all
     sa = requests.Session()
     assert login_session(sa, ADMIN_USER, ADMIN_PASS).status_code == 302
-    sa.get(f"{BASE_URL}/sso/logout-all", allow_redirects=False)
+    csrf_sa2 = get_csrf_requests(sa, f"{BASE_URL}/sso/portal")
+    sa.post(f"{BASE_URL}/sso/logout-all", data={"csrf_token": csrf_sa2}, allow_redirects=False)
     assert sa.get(f"{BASE_URL}/", allow_redirects=False).status_code == 302
     assert sb.get(f"{BASE_URL}/", allow_redirects=False).status_code == 302
     print("[PASS] 7. Logout thường hủy phiên hiện tại; /sso/logout-all hủy TẤT CẢ phiên của user.")
@@ -174,7 +184,9 @@ def main():
     pw2 = "NewStrongPass!2026B"
 
     s_reg = requests.Session()
+    csrf_reg = get_csrf_requests(s_reg, f"{BASE_URL}/register")
     r_reg = s_reg.post(f"{BASE_URL}/register", data={
+        "csrf_token": csrf_reg,
         "uid": test_uid, "cn": "Security Test User", "mail": test_mail,
         "group": "sinhvien", "password": pw1, "confirm_password": pw1
     }, allow_redirects=False)
@@ -190,15 +202,17 @@ def main():
 
     # Trigger forgot password and read latest token from DB? (DB stores hash, so read from reset_link in response html!)
     s_fp = requests.Session()
-    r_fp = s_fp.post(f"{BASE_URL}/forgot-password", data={"identifier": test_uid})
+    csrf_fp = get_csrf_requests(s_fp, f"{BASE_URL}/forgot-password")
+    r_fp = s_fp.post(f"{BASE_URL}/forgot-password", data={"csrf_token": csrf_fp, "identifier": test_uid})
     assert r_fp.status_code == 200
     import re
     m = re.search(r"reset-password\?token=([A-Za-z0-9_\-]+)", r_fp.text)
     assert m, "Không tìm thấy demo reset_link để test!"
     reset_token = m.group(1)
 
+    csrf_rp = get_csrf_requests(s_fp, f"{BASE_URL}/reset-password?token={reset_token}")
     r_rp = s_fp.post(f"{BASE_URL}/reset-password?token={reset_token}", data={
-        "token": reset_token, "new_password": pw2, "confirm_password": pw2
+        "csrf_token": csrf_rp, "token": reset_token, "new_password": pw2, "confirm_password": pw2
     }, allow_redirects=False)
     assert r_rp.status_code == 302, f"Reset password thất bại: {r_rp.status_code}"
 
@@ -216,11 +230,12 @@ def main():
 
     s_adm = requests.Session()
     assert login_session(s_adm, ADMIN_USER, ADMIN_PASS).status_code == 302
-    r_del = s_adm.post(f"{BASE_URL}/users/delete/{test_uid}", allow_redirects=False)
+    csrf_adm = get_csrf_requests(s_adm, f"{BASE_URL}/users")
+    r_del = s_adm.post(f"{BASE_URL}/users/delete/{test_uid}", data={"csrf_token": csrf_adm}, allow_redirects=False)
     assert r_del.status_code == 302
     assert su3.get(f"{BASE_URL}/apps/qldt", allow_redirects=False).status_code == 302, \
         "LỖ HỔNG: Phiên su3 vẫn sống sau khi admin xóa tài khoản!"
-    s_adm.get(f"{BASE_URL}/logout", allow_redirects=False)
+    s_adm.post(f"{BASE_URL}/logout", data={"csrf_token": csrf_adm}, allow_redirects=False)
     print("[PASS] 8b. /users/delete/<uid> thu hồi toàn bộ phiên của user.")
 
     # Cleanup test DB rows

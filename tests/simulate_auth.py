@@ -5,10 +5,11 @@ except:
     pass
 
 from radius_client import send_radius_auth
+from env_helper import get_radius_secret
 
 def test_user(username, password, expected_vlan=None):
     print(f"\n[TESTING] Authenticating user: '{username}' with password: '{password}'")
-    result = send_radius_auth('127.0.0.1', 1812, 'testing123', username, password)
+    result = send_radius_auth('127.0.0.1', 1812, get_radius_secret(), username, password)
     
     code_name = result['code_name']
     vlan = result['vlan']

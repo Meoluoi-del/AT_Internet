@@ -4,22 +4,27 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <meta name="color-scheme" content="light">
+    <meta name="csrf-token" content="{{ csrf_token() }}">
     <title>{% block title %}NAC Management Center{% endblock %} - PTITHCM Network Security</title>
-    <link rel="stylesheet" href="{{ url_for('static', filename='css/app.css') }}">
-    <script src="{{ url_for('static', filename='js/ui.js') }}" defer></script>
+    <link rel="stylesheet" href="{{ url_for('static', filename='css/app.css', v='3') }}">
+    <script src="{{ url_for('static', filename='js/ui.js', v='2') }}" defer></script>
 </head>
 <body>
 {% include '_icons.html' %}
 
 <div class="shell">
+    <div class="sidebar-backdrop" data-nav-close aria-hidden="true"></div>
     <!-- SIDEBAR -->
-    <aside class="sidebar">
+    <aside class="sidebar" id="mainSidebar" aria-label="Thanh điều hướng hệ thống">
         <div class="brand">
             <span class="brand-mark"><svg class="icon icon-lg" aria-hidden="true"><use href="#i-shield"/></svg></span>
             <div>
                 <h1 class="brand-name">NAC Control</h1>
                 <p class="brand-sub">PTITHCM Security</p>
             </div>
+            <button type="button" class="sidebar-close-btn" data-nav-close aria-label="Đóng menu điều hướng">
+                <svg class="icon" aria-hidden="true"><use href="#i-x"/></svg>
+            </button>
         </div>
 
         <nav class="nav" aria-label="Điều hướng chính">
@@ -130,12 +135,15 @@
                         {{ current_role }}
                     </span>
                 </div>
-                <a href="{{ url_for('logout') }}" class="logout-btn btn btn-sm btn-icon btn-ghost" title="Đăng xuất an toàn (SLO)" aria-label="Đăng xuất an toàn (SLO)">
-                    <svg class="icon" aria-hidden="true"><use href="#i-logout"/></svg>
-                </a>
+                <form method="POST" action="{{ url_for('logout') }}" class="inline-form">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                    <button type="submit" class="logout-btn btn btn-sm btn-icon btn-ghost" title="Đăng xuất an toàn (SLO)" aria-label="Đăng xuất an toàn (SLO)">
+                        <svg class="icon" aria-hidden="true"><use href="#i-logout"/></svg>
+                    </button>
+                </form>
             </div>
             <div class="session-line">
-                <span class="row" style="gap:5px;">
+                <span class="row gap-1">
                     <svg class="icon icon-sm" aria-hidden="true"><use href="#i-shield-check"/></svg>
                     <span>Phiên:</span>
                 </span>
@@ -148,7 +156,11 @@
     <main class="main">
         <header class="topbar">
             <div class="topbar-left">
+                <button type="button" class="mobile-menu-btn" data-nav-toggle aria-controls="mainSidebar" aria-expanded="false" aria-label="Mở menu điều hướng">
+                    <svg class="icon" aria-hidden="true"><use href="#i-menu"/></svg>
+                </button>
                 <span class="status status-ok">Cụm Microservices Live</span>
+                <span class="topbar-sep" aria-hidden="true"></span>
                 <span class="topbar-meta">dc=attt,dc=ptit,dc=edu,dc=vn</span>
             </div>
             <div class="topbar-right">
@@ -193,7 +205,7 @@
             {% with messages = get_flashed_messages(with_categories=true) %}
                 {% if messages %}
                     {% for category, message in messages %}
-                    <div class="alert {% if category == 'danger' %}alert-danger{% elif category == 'warning' %}alert-warn{% elif category == 'info' %}alert-info{% else %}alert-ok{% endif %}" role="status" style="margin-bottom:10px;">
+                    <div class="alert {% if category == 'danger' %}alert-danger{% elif category == 'warning' %}alert-warn{% elif category == 'info' %}alert-info{% else %}alert-ok{% endif %} mb-2" role="status">
                         <svg class="icon" aria-hidden="true">
                             <use href="{% if category == 'danger' %}#i-x-circle{% elif category == 'warning' %}#i-alert{% elif category == 'info' %}#i-info{% else %}#i-check-circle{% endif %}"/>
                         </svg>
@@ -338,17 +350,20 @@
                             if (actionCell && currentRole !== 'admin') {
                                 actionCell.innerHTML = '<span class="muted small">Chỉ xem</span>';
                             } else if (actionCell) {
+                                const csrfMeta = document.querySelector('meta[name="csrf-token"]');
+                                const csrfToken = csrfMeta ? csrfMeta.getAttribute('content') || '' : '';
                                 actionCell.innerHTML = `
                                 <button type="button"
                                     data-uid="${escapeHtml(u.uid)}" data-cn="${escapeHtml(row.dataset.rawCn || u.uid)}" data-group="${escapeHtml(u.group)}"
                                     onclick="openUnlockModal(this.dataset.uid, this.dataset.cn, this.dataset.group)"
                                     title="Mở khóa tài khoản và khôi phục quyền truy cập"
-                                    class="btn btn-sm">
+                                    class="btn btn-outline-ok btn-sm">
                                     <svg class="icon icon-sm" aria-hidden="true"><use href="#i-key"/></svg>
                                     <span>Mở khóa</span>
                                 </button>
                                 <form method="POST" action="/users/delete/${encodeURIComponent(u.uid)}" class="inline-block" onsubmit='return confirm("Bạn có chắc chắn muốn xóa tài khoản " + ${JSON.stringify(u.uid)} + " khỏi LDAP?")'>
-                                    <button type="submit" title="Xóa tài khoản vĩnh viễn" aria-label="Xóa tài khoản ${escapeHtml(u.uid)}" class="btn btn-danger btn-sm btn-icon">
+                                    <input type="hidden" name="csrf_token" value="${escapeHtml(csrfToken)}">
+                                    <button type="submit" title="Xóa tài khoản vĩnh viễn" aria-label="Xóa tài khoản ${escapeHtml(u.uid)}" class="btn btn-outline-danger btn-sm btn-icon">
                                         <svg class="icon icon-sm" aria-hidden="true"><use href="#i-trash"/></svg>
                                     </button>
                                 </form>`;

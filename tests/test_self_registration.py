@@ -20,6 +20,7 @@ import urllib.parse
 import http.cookiejar
 import json
 import re
+from csrf_helper import extract_csrf_token, get_csrf_urllib
 
 os.environ['LDAP_HOST'] = '127.0.0.1'
 os.environ['DB_HOST'] = '127.0.0.1'
@@ -62,6 +63,8 @@ def test_registration_flow():
     m_sid = re.search(r'sid=([a-f0-9]+)', reg_url)
     current_sid = m_sid.group(1) if m_sid else ''
     reg_html = resp.read().decode('utf-8')
+    reg_csrf = extract_csrf_token(reg_html)
+    assert reg_csrf, "Thiếu csrf_token trên form /register"
     assert resp.status == 200
     assert 'name="uid"' in reg_html
     assert 'name="cn"' in reg_html
@@ -76,6 +79,7 @@ def test_registration_flow():
 
     # 3.1 Mật khẩu không khớp
     data = urllib.parse.urlencode({
+        'csrf_token': reg_csrf,
         'sid': current_sid,
         'uid': 'sv_test_invalid',
         'cn': 'Nguyễn Văn Test',
@@ -91,6 +95,7 @@ def test_registration_flow():
 
     # 3.2 Tên đăng nhập quản trị dành riêng (admin)
     data = urllib.parse.urlencode({
+        'csrf_token': reg_csrf,
         'sid': current_sid,
         'uid': 'admin',
         'cn': 'Hacker Muốn Làm Admin',
@@ -106,6 +111,7 @@ def test_registration_flow():
 
     # 3.3 Nhóm cấm (quantri)
     data = urllib.parse.urlencode({
+        'csrf_token': reg_csrf,
         'sid': current_sid,
         'uid': 'sv_fake_admin',
         'cn': 'Fake Admin',
@@ -121,6 +127,7 @@ def test_registration_flow():
 
     # 3.4 Username đã tồn tại (sv_vinh)
     data = urllib.parse.urlencode({
+        'csrf_token': reg_csrf,
         'sid': current_sid,
         'uid': 'sv_vinh',
         'cn': 'Nguyễn Văn Vinh Fake',
@@ -136,6 +143,7 @@ def test_registration_flow():
 
     # 3.5 Chính sách mật khẩu: Dưới 12 ký tự
     data = urllib.parse.urlencode({
+        'csrf_token': reg_csrf,
         'sid': current_sid,
         'uid': 'sv_short_pass',
         'cn': 'Nguyễn Văn Ngắn',
@@ -151,6 +159,7 @@ def test_registration_flow():
 
     # 3.6 Chính sách mật khẩu: Thiếu chữ in hoa (A-Z)
     data = urllib.parse.urlencode({
+        'csrf_token': reg_csrf,
         'sid': current_sid,
         'uid': 'sv_no_upper',
         'cn': 'Nguyễn Văn Thường',
@@ -166,6 +175,7 @@ def test_registration_flow():
 
     # 3.7 Chính sách mật khẩu: Thiếu chữ số (0-9)
     data = urllib.parse.urlencode({
+        'csrf_token': reg_csrf,
         'sid': current_sid,
         'uid': 'sv_no_digit',
         'cn': 'Nguyễn Văn Chữ',
@@ -181,6 +191,7 @@ def test_registration_flow():
 
     # 3.8 Chính sách mật khẩu: Thiếu ký tự đặc biệt
     data = urllib.parse.urlencode({
+        'csrf_token': reg_csrf,
         'sid': current_sid,
         'uid': 'sv_no_special',
         'cn': 'Nguyễn Văn Đơn Giản',
@@ -199,6 +210,7 @@ def test_registration_flow():
     test_user_sv = "sv_tuananh"
     test_pass_sv = "TuanAnhPass123!"
     data = urllib.parse.urlencode({
+        'csrf_token': reg_csrf,
         'sid': current_sid,
         'uid': test_user_sv,
         'cn': 'Lê Tuấn Anh',
@@ -218,7 +230,9 @@ def test_registration_flow():
     r_login = sv_opener.open(f"{BASE_URL}/login")
     m_sv_sid = re.search(r'sid=([a-f0-9]+)', r_login.geturl())
     sv_sid = m_sv_sid.group(1) if m_sv_sid else ''
+    sv_login_csrf = extract_csrf_token(r_login.read().decode('utf-8'))
     login_data = urllib.parse.urlencode({
+        'csrf_token': sv_login_csrf,
         'sid': sv_sid,
         'username': test_user_sv,
         'password': test_pass_sv
@@ -244,7 +258,9 @@ def test_registration_flow():
     r_gv_reg = gv_reg_opener.open(f"{BASE_URL}/register")
     m_gv_reg_sid = re.search(r'sid=([a-f0-9]+)', r_gv_reg.geturl())
     gv_reg_sid = m_gv_reg_sid.group(1) if m_gv_reg_sid else ''
+    gv_reg_csrf = extract_csrf_token(r_gv_reg.read().decode('utf-8'))
     data_gv = urllib.parse.urlencode({
+        'csrf_token': gv_reg_csrf,
         'sid': gv_reg_sid,
         'uid': test_user_gv,
         'cn': 'Trần Thu Hương',
@@ -264,7 +280,9 @@ def test_registration_flow():
     r_gv_login = gv_opener.open(f"{BASE_URL}/login")
     m_gv_sid = re.search(r'sid=([a-f0-9]+)', r_gv_login.geturl())
     gv_sid = m_gv_sid.group(1) if m_gv_sid else ''
+    gv_login_csrf = extract_csrf_token(r_gv_login.read().decode('utf-8'))
     login_data_gv = urllib.parse.urlencode({
+        'csrf_token': gv_login_csrf,
         'sid': gv_sid,
         'username': test_user_gv,
         'password': test_pass_gv

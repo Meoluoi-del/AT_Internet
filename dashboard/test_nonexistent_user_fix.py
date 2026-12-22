@@ -1,3 +1,4 @@
+import re
 import unittest
 import requests
 from models import DBManager, get_db_connection
@@ -45,13 +46,14 @@ class TestNonExistentUserAlertFix(unittest.TestCase):
         """Kiểm tra trang đăng nhập Dashboard không sinh cảnh báo đếm khóa tài khoản cho user không tồn tại"""
         s = requests.Session()
         r = s.get('http://127.0.0.1:5000/login')
-        sid = r.url.split('sid=')[-1]
+        m_csrf = re.search(r'name="csrf_token"\s+value="([^"]+)"', r.text)
+        csrf_tok = m_csrf.group(1) if m_csrf else ''
         
         # Thử đăng nhập bằng tài khoản không có trong ADMIN_USERS
         resp = s.post('http://127.0.0.1:5000/login', data={
+            'csrf_token': csrf_tok,
             'username': 'ghost_admin_fake',
-            'password': 'wrongpassword123',
-            'sid': sid
+            'password': 'wrongpassword123'
         })
         self.assertIn('Sai tên đăng nhập hoặc mật khẩu!', resp.text)
         self.assertNotIn('lần thử trước khi tài khoản bị khóa', resp.text)
@@ -68,12 +70,13 @@ class TestNonExistentUserAlertFix(unittest.TestCase):
         """Kiểm tra trang đăng nhập Dashboard vẫn cảnh báo đếm ngược khóa tài khoản cho user thật (admin)"""
         s = requests.Session()
         r = s.get('http://127.0.0.1:5000/login')
-        sid = r.url.split('sid=')[-1]
+        m_csrf = re.search(r'name="csrf_token"\s+value="([^"]+)"', r.text)
+        csrf_tok = m_csrf.group(1) if m_csrf else ''
         
         resp = s.post('http://127.0.0.1:5000/login', data={
+            'csrf_token': csrf_tok,
             'username': 'admin',
-            'password': 'WrongAdminPassword123!',
-            'sid': sid
+            'password': 'WrongAdminPassword123!'
         })
         self.assertIn('lần thử trước khi tài khoản bị khóa', resp.text)
         print("OK: Dang nhap user that (admin) van canh bao so lan thu con lai dung quy tac!")

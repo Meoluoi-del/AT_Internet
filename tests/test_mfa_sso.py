@@ -12,6 +12,7 @@ import urllib.parse
 import json
 import http.cookiejar
 import re
+from csrf_helper import extract_csrf_token, get_csrf_urllib
 
 def run_mfa_sso_tests():
     print("="*75)
@@ -48,16 +49,17 @@ def run_mfa_sso_tests():
     
     # Đăng nhập Admin
     init_req = opener.open(f"{base}/")
-    login_url = init_req.geturl()
-    sid = urllib.parse.parse_qs(urllib.parse.urlparse(login_url).query)['sid'][0]
+    init_html = init_req.read().decode('utf-8')
+    login_csrf = extract_csrf_token(init_html)
 
-    login_post = urllib.parse.urlencode({'username': 'admin', 'password': 'AdminPassword123!', 'sid': sid}).encode('utf-8')
-    resp_login = opener.open(f"{base}/login?sid={sid}", data=login_post)
+    login_post = urllib.parse.urlencode({'csrf_token': login_csrf, 'username': 'admin', 'password': 'AdminPassword123!'}).encode('utf-8')
+    resp_login = opener.open(f"{base}/login", data=login_post)
     print(f"  [ĐẠT] Đăng nhập Admin bước 1: {resp_login.geturl()}")
 
     # Truy cập trang MFA Setup
-    setup_req = opener.open(f"{base}/mfa/setup?sid={sid}")
+    setup_req = opener.open(f"{base}/mfa/setup")
     setup_html = setup_req.read().decode('utf-8')
+    setup_csrf = extract_csrf_token(setup_html)
     
     import re
     secret_match = re.search(r'id="secretKeyText">([A-Z2-7]+)<', setup_html)
@@ -74,12 +76,12 @@ def run_mfa_sso_tests():
 
     # Kích hoạt MFA
     enable_post = urllib.parse.urlencode({
+        'csrf_token': setup_csrf,
         'action': 'enable',
         'secret_key': secret_key,
-        'code': current_otp,
-        'sid': sid
+        'code': current_otp
     }).encode('utf-8')
-    resp_enable = opener.open(f"{base}/mfa/setup?sid={sid}", data=enable_post)
+    resp_enable = opener.open(f"{base}/mfa/setup", data=enable_post)
     enable_html = resp_enable.read().decode('utf-8')
     mfa_active = "MFA Đang Bật" in enable_html or "Kích hoạt thành công" in enable_html
     print(f"  [{'ĐẠT' if mfa_active else 'HỎNG'}] Kích hoạt thành công MFA cho tài khoản Admin!")
@@ -89,30 +91,35 @@ def run_mfa_sso_tests():
     # ====================================================================
     print("\n[PHẦN 3: KIỂM THỬ QUY TRÌNH ĐĂNG NHẬP 2 BƯỚC (PASSWORD + TOTP)]")
     
-    # Đăng xuất
-    opener.open(f"{base}/logout?sid={sid}")
+    # Đăng xuất (POST + CSRF)
+    logout_csrf = extract_csrf_token(enable_html) or setup_csrf
+    logout_resp = opener.open(f"{base}/logout", data=urllib.parse.urlencode({'csrf_token': logout_csrf}).encode('utf-8'))
+    login_csrf2 = extract_csrf_token(logout_resp.read().decode('utf-8')) or get_csrf_urllib(opener, f"{base}/login")
     print("  [ĐẠT] Đã đăng xuất Admin.")
 
     # Đăng nhập lại với Password
-    login_post2 = urllib.parse.urlencode({'username': 'admin', 'password': 'AdminPassword123!', 'sid': sid}).encode('utf-8')
-    resp_step1 = opener.open(f"{base}/login?sid={sid}", data=login_post2)
+    login_post2 = urllib.parse.urlencode({'csrf_token': login_csrf2, 'username': 'admin', 'password': 'AdminPassword123!'}).encode('utf-8')
+    resp_step1 = opener.open(f"{base}/login", data=login_post2)
     step1_url = resp_step1.geturl()
+    step1_html = resp_step1.read().decode('utf-8')
+    mfa_csrf = extract_csrf_token(step1_html)
     redirected_to_mfa = "mfa/verify" in step1_url
     print(f"  [{'ĐẠT' if redirected_to_mfa else 'HỎNG'}] Bước 1 đúng pass -> Tự động chuyển sang trang MFA Step 2: {step1_url}")
 
     # Thử mã sai -> Phải bị từ chối
-    wrong_post = urllib.parse.urlencode({'code': '000000', 'sid': sid}).encode('utf-8')
-    resp_wrong = opener.open(f"{base}/mfa/verify?sid={sid}", data=wrong_post)
+    wrong_post = urllib.parse.urlencode({'csrf_token': mfa_csrf, 'code': '000000'}).encode('utf-8')
+    resp_wrong = opener.open(f"{base}/mfa/verify", data=wrong_post)
     wrong_html = resp_wrong.read().decode('utf-8')
-    rejected_wrong = "không đúng hoặc đã hết hạn" in wrong_html
+    rejected_wrong = "không đúng" in wrong_html
     print(f"  [{'ĐẠT' if rejected_wrong else 'HỎNG'}] Nhập sai mã OTP (000000) -> Hệ thống từ chối chính xác!")
 
     # Nhập mã OTP đúng -> Phải vào được Dashboard
     fresh_otp = get_totp_code(secret_key)
-    correct_post = urllib.parse.urlencode({'code': fresh_otp, 'sid': sid}).encode('utf-8')
-    resp_step2 = opener.open(f"{base}/mfa/verify?sid={sid}", data=correct_post)
+    correct_post = urllib.parse.urlencode({'csrf_token': mfa_csrf, 'code': fresh_otp}).encode('utf-8')
+    resp_step2 = opener.open(f"{base}/mfa/verify", data=correct_post)
     step2_html = resp_step2.read().decode('utf-8')
-    login_success = "BẢNG ĐIỀU KHIỂN TRUNG TÂM" in step2_html or "ADMIN" in step2_html
+    post_mfa_csrf = extract_csrf_token(step2_html)
+    login_success = "BẢNG ĐIỀU KHIỂN" in step2_html or "ADMIN" in step2_html or "Chào mừng" in step2_html
     print(f"  [{'ĐẠT' if login_success else 'HỎNG'}] Nhập mã OTP hợp lệ ({fresh_otp}) -> Đăng nhập 2 lớp thành công!")
 
     # ====================================================================
@@ -121,7 +128,7 @@ def run_mfa_sso_tests():
     print("\n[PHẦN 4: KIỂM THỬ OAUTH 2.0 AUTHORIZATION CODE & JWT USERINFO]")
     
     # 4.1 Authorize
-    auth_url = f"{base}/oauth/authorize?client_id=qldt_lms&redirect_uri=http://qldt.ptit.edu.vn/sso/callback&state=test_state_123&sid={sid}"
+    auth_url = f"{base}/oauth/authorize?client_id=qldt_lms&redirect_uri=http://qldt.ptit.edu.vn/sso/callback&state=test_state_123"
     
     class NoRedirectHandler(urllib.request.HTTPRedirectHandler):
         def http_error_302(self, req, fp, code, msg, headers):
@@ -174,8 +181,9 @@ def run_mfa_sso_tests():
     # PHẦN 5: DỌN DẸP TRẠNG THÁI (TẮT MFA ĐỂ NGƯỜI DÙNG TỰ DO TEST)
     # ====================================================================
     print("\n[PHẦN 5: DỌN DẸP TRẠNG THÁI VỀ BAN ĐẦU]")
-    disable_post = urllib.parse.urlencode({'action': 'disable', 'sid': sid}).encode('utf-8')
-    opener.open(f"{base}/mfa/setup?sid={sid}", data=disable_post)
+    disable_csrf = post_mfa_csrf or get_csrf_urllib(opener, f"{base}/mfa/setup")
+    disable_post = urllib.parse.urlencode({'csrf_token': disable_csrf, 'action': 'disable'}).encode('utf-8')
+    opener.open(f"{base}/mfa/setup", data=disable_post)
     print("  [ĐẠT] Đã đưa MFA về trạng thái cấu hình linh hoạt (người dùng có thể tự bật trên Web).")
 
     print("\n" + "="*75)
