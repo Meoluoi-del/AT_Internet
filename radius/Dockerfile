@@ -1,4 +1,4 @@
-FROM freeradius/freeradius-server:3.2.10
+FROM freeradius/freeradius-server:3.2.11
 
 # Copy custom configurations
 COPY clients.conf /etc/raddb/clients.conf

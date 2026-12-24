@@ -1,10 +1,28 @@
 import os
+import re
 import ssl
 import hashlib
 import base64
 import logging
 from ldap3 import Server, Connection, Tls, ALL, SUBTREE, BASE, MODIFY_REPLACE, MODIFY_ADD, MODIFY_DELETE
+from ldap3.core.exceptions import LDAPInvalidDnError
+from ldap3.utils.dn import escape_rdn, parse_dn
+from ldap3.utils.conv import escape_filter_chars
 from config import Config
+
+UID_PATTERN = re.compile(r'^[a-z0-9_]{3,30}$')
+ALLOWED_LDAP_GROUPS = {'sinhvien', 'giangvien', 'quantri', 'quarantine'}
+
+
+def _is_valid_ldap_str(value, max_len: int = 128, allow_empty: bool = False) -> bool:
+    """Chặn kiểu dữ liệu sai, ký tự điều khiển (0x00-0x1F, 0x7F) và chuỗi quá dài."""
+    if not isinstance(value, str):
+        return False
+    if not value:
+        return allow_empty
+    if len(value) > max_len:
+        return False
+    return not any(ord(c) < 32 or ord(c) == 127 for c in value)
 
 def ssha_hash(password: str) -> str:
     """Generate standard OpenLDAP SSHA password hash with 4-byte random salt."""
@@ -49,6 +67,18 @@ class LDAPClient:
         )
         return conn
 
+    def _user_dn(self, uid: str) -> str:
+        """Tạo user DN an toàn bằng escape_rdn (chống LDAP DN Injection)."""
+        if not _is_valid_ldap_str(uid, max_len=64):
+            raise ValueError("Invalid LDAP uid")
+        return f"uid={escape_rdn(uid)},{self.users_dn}"
+
+    def _group_dn(self, group_name: str) -> str:
+        """Tạo group DN an toàn bằng escape_rdn (chống LDAP DN Injection)."""
+        if not _is_valid_ldap_str(group_name, max_len=64):
+            raise ValueError("Invalid LDAP group name")
+        return f"cn={escape_rdn(group_name)},{self.groups_dn}"
+
     def get_all_users(self):
         """Retrieve all users with their group memberships and VLAN status."""
         conn = self._get_connection()
@@ -84,22 +114,29 @@ class LDAPClient:
                 g_name = str(g_entry.cn)
                 members = [str(m) for m in g_entry.member.values] if g_entry.member else []
                 for m_dn in members:
-                    # extract uid from DN (e.g., uid=sv_an,ou=users,...)
-                    parts = [p.strip() for p in m_dn.split(',')]
-                    for p in parts:
-                        if p.lower().startswith('uid='):
-                            uid = p.split('=', 1)[1]
-                            if uid in users_map:
-                                users_map[uid]['group'] = g_name
-                                if g_name == 'quantri':
-                                    users_map[uid]['vlan'] = '10'
-                                elif g_name == 'sinhvien':
-                                    users_map[uid]['vlan'] = '20'
-                                elif g_name == 'giangvien':
-                                    users_map[uid]['vlan'] = '30'
-                                elif g_name == 'quarantine':
-                                    users_map[uid]['vlan'] = '99'
-                                    users_map[uid]['status'] = 'quarantined'
+                    # Phân tích DN chuẩn RFC 4514 bằng parse_dn (an toàn với dấu phẩy escaped)
+                    try:
+                        rdns = parse_dn(m_dn)
+                    except (ValueError, LDAPInvalidDnError):
+                        continue
+                    if (
+                        len(rdns) >= 2
+                        and rdns[0][0].lower() == 'uid'
+                        and rdns[1][0].lower() == 'ou'
+                        and rdns[1][1].lower() == 'users'
+                    ):
+                        uid = rdns[0][1]
+                        if uid in users_map:
+                            users_map[uid]['group'] = g_name
+                            if g_name == 'quantri':
+                                users_map[uid]['vlan'] = '10'
+                            elif g_name == 'sinhvien':
+                                users_map[uid]['vlan'] = '20'
+                            elif g_name == 'giangvien':
+                                users_map[uid]['vlan'] = '30'
+                            elif g_name == 'quarantine':
+                                users_map[uid]['vlan'] = '99'
+                                users_map[uid]['status'] = 'quarantined'
                                     
             return list(users_map.values())
         finally:
@@ -107,14 +144,36 @@ class LDAPClient:
 
     def authenticate(self, uid: str, password: str) -> bool:
         """
-        Xác thực tài khoản người dùng qua OpenLDAP bằng cơ chế Direct Bind.
-        Hỗ trợ toàn bộ tài khoản Sinh viên, Giảng viên trong hệ thống IAM trường.
+        Xác thực tài khoản người dùng qua OpenLDAP theo chuẩn Search-then-Bind:
+        1. Tìm đúng 1 entry bằng filter đã escape_filter_chars.
+        2. Bind trực tiếp bằng entry.entry_dn thật trả về từ OpenLDAP (không ghép DN từ input).
         """
-        if not uid or not password:
+        if not _is_valid_ldap_str(uid, max_len=64):
             return False
-        user_dn = f"uid={uid},{self.users_dn}"
+        if not isinstance(password, str) or not password or '\x00' in password:
+            return False
+        conn = None
         try:
-            user_conn = Connection(self.server, user=user_dn, password=password)
+            conn = self._get_connection()
+            conn.search(
+                search_base=self.users_dn,
+                search_filter=f'(&(objectClass=inetOrgPerson)(uid={escape_filter_chars(uid)}))',
+                search_scope=SUBTREE,
+                attributes=['uid']
+            )
+            if len(conn.entries) != 1:
+                return False
+            entry_dn = str(conn.entries[0].entry_dn or '').strip()
+            if not entry_dn:
+                return False
+        except Exception:
+            return False
+        finally:
+            if conn:
+                conn.unbind()
+
+        try:
+            user_conn = Connection(self.server, user=entry_dn, password=password)
             if user_conn.bind():
                 user_conn.unbind()
                 return True
@@ -123,24 +182,28 @@ class LDAPClient:
             return False
 
     def get_user_info(self, uid: str) -> dict:
-        """Lấy thông tin hồ sơ chi tiết của người dùng từ OpenLDAP (cn, mail, group, vlan, status)."""
+        """Lấy thông tin hồ sơ chi tiết của người dùng từ OpenLDAP (trả về uid canonical từ LDAP)."""
+        if not _is_valid_ldap_str(uid, max_len=64):
+            return None
         conn = self._get_connection()
         try:
             conn.search(
                 search_base=self.users_dn,
-                search_filter=f'(uid={uid})',
+                search_filter=f'(&(objectClass=inetOrgPerson)(uid={escape_filter_chars(uid)}))',
                 search_scope=SUBTREE,
                 attributes=['uid', 'cn', 'sn', 'mail', 'description']
             )
-            if not conn.entries:
+            if len(conn.entries) != 1:
                 return None
             entry = conn.entries[0]
-            group = self.get_user_group(uid) or 'sinhvien'
+            canonical_uid = str(entry.uid)
+            entry_dn = str(entry.entry_dn or '')
+            group = self.get_user_group(canonical_uid, user_dn=entry_dn) or 'sinhvien'
             vlan_map = {'quantri': '10', 'sinhvien': '20', 'giangvien': '30', 'quarantine': '99'}
             return {
-                'uid': uid,
-                'cn': str(entry.cn) if entry.cn else uid,
-                'mail': str(entry.mail) if entry.mail else f"{uid}@ptit.edu.vn",
+                'uid': canonical_uid,
+                'cn': str(entry.cn) if entry.cn else canonical_uid,
+                'mail': str(entry.mail) if entry.mail else f"{canonical_uid}@ptit.edu.vn",
                 'group': group,
                 'vlan': vlan_map.get(group, '20'),
                 'status': 'quarantined' if group == 'quarantine' else 'active'
@@ -150,25 +213,31 @@ class LDAPClient:
 
     def user_exists(self, uid: str) -> bool:
         """Kiểm tra tài khoản có thực sự tồn tại trong cây thư mục OpenLDAP hay không."""
+        if not _is_valid_ldap_str(uid, max_len=64):
+            return False
         conn = self._get_connection()
         try:
             conn.search(
                 search_base=self.users_dn,
-                search_filter=f'(uid={uid})',
+                search_filter=f'(&(objectClass=inetOrgPerson)(uid={escape_filter_chars(uid)}))',
                 search_scope=SUBTREE,
                 attributes=['uid']
             )
-            return len(conn.entries) > 0
+            return len(conn.entries) == 1
         finally:
             conn.unbind()
 
-    def get_user_group(self, uid: str):
+    def get_user_group(self, uid: str, user_dn: str = None):
+        if not _is_valid_ldap_str(uid, max_len=64):
+            return None
+        if user_dn is not None and not _is_valid_ldap_str(user_dn, max_len=512):
+            return None
         conn = self._get_connection()
         try:
-            user_dn = f"uid={uid},{self.users_dn}"
+            target_dn = user_dn if user_dn else self._user_dn(uid)
             conn.search(
                 search_base=self.groups_dn,
-                search_filter=f'(&(objectClass=groupOfNames)(member={user_dn}))',
+                search_filter=f'(&(objectClass=groupOfNames)(member={escape_filter_chars(target_dn)}))',
                 search_scope=SUBTREE,
                 attributes=['cn']
             )
@@ -179,9 +248,19 @@ class LDAPClient:
             conn.unbind()
 
     def create_user(self, uid: str, cn: str, sn: str, mail: str, password: str, group_name: str, desc: str = ""):
+        if not isinstance(uid, str) or not UID_PATTERN.match(uid):
+            raise ValueError("Invalid LDAP uid format")
+        if group_name not in ALLOWED_LDAP_GROUPS:
+            raise ValueError("Invalid LDAP group name")
+        if not _is_valid_ldap_str(cn, max_len=128) or not _is_valid_ldap_str(sn or '', max_len=128, allow_empty=True):
+            raise ValueError("Invalid LDAP name attribute")
+        if not _is_valid_ldap_str(mail or '', max_len=128, allow_empty=True):
+            raise ValueError("Invalid LDAP mail attribute")
+        if not isinstance(password, str) or not password or '\x00' in password:
+            raise ValueError("Invalid LDAP password")
         conn = self._get_connection()
         try:
-            user_dn = f"uid={uid},{self.users_dn}"
+            user_dn = self._user_dn(uid)
             password_ssha = ssha_hash(password)
             
             # 1. Add inetOrgPerson object
@@ -199,7 +278,7 @@ class LDAPClient:
                 raise Exception(f"Failed to create LDAP user: {conn.result.get('description')}")
             
             # 2. Add user DN to the specified group
-            group_dn = f"cn={group_name},{self.groups_dn}"
+            group_dn = self._group_dn(group_name)
             conn.modify(group_dn, {'member': [(MODIFY_ADD, [user_dn])]})
             if conn.result.get('result') not in (0, 68):
                 # Rollback user entry on failure
@@ -212,11 +291,11 @@ class LDAPClient:
     def delete_user(self, uid: str):
         conn = self._get_connection()
         try:
-            user_dn = f"uid={uid},{self.users_dn}"
+            user_dn = self._user_dn(uid)
             # 1. Remove from all groups
             conn.search(
                 search_base=self.groups_dn,
-                search_filter=f'(&(objectClass=groupOfNames)(member={user_dn}))',
+                search_filter=f'(&(objectClass=groupOfNames)(member={escape_filter_chars(user_dn)}))',
                 search_scope=SUBTREE,
                 attributes=['cn']
             )
@@ -237,8 +316,8 @@ class LDAPClient:
         """
         conn = self._get_connection()
         try:
-            user_dn = f"uid={uid},{self.users_dn}"
-            target_group_dn = f"cn={new_group},{self.groups_dn}"
+            user_dn = self._user_dn(uid)
+            target_group_dn = self._group_dn(new_group)
 
             # 1. Kiểm tra nhóm đích có tồn tại trong OpenLDAP không
             conn.search(
@@ -260,7 +339,7 @@ class LDAPClient:
             # 3. Gỡ người dùng khỏi các nhóm khác
             conn.search(
                 search_base=self.groups_dn,
-                search_filter=f'(&(objectClass=groupOfNames)(member={user_dn}))',
+                search_filter=f'(&(objectClass=groupOfNames)(member={escape_filter_chars(user_dn)}))',
                 search_scope=SUBTREE,
                 attributes=['cn']
             )
@@ -288,27 +367,33 @@ class LDAPClient:
 
     def get_user_by_email_or_uid(self, identifier: str) -> dict:
         """Tra cứu thông tin người dùng từ OpenLDAP bằng username (uid) hoặc email."""
-        if not identifier or not isinstance(identifier, str):
+        if not isinstance(identifier, str):
+            return None
+        # Chặn ký tự điều khiển TRƯỚC khi strip() để không âm thầm nuốt \r, \n, \t
+        if not _is_valid_ldap_str(identifier, max_len=128):
             return None
         identifier = identifier.strip()
+        if not identifier:
+            return None
         conn = self._get_connection()
         try:
-            safe_id = identifier.replace('*', '').replace('(', '').replace(')', '').replace('\\', '')
+            safe_id = escape_filter_chars(identifier)
             conn.search(
                 search_base=self.users_dn,
-                search_filter=f'(|(uid={safe_id})(mail={safe_id}))',
+                search_filter=f'(&(objectClass=inetOrgPerson)(|(uid={safe_id})(mail={safe_id})))',
                 search_scope=SUBTREE,
                 attributes=['uid', 'cn', 'sn', 'mail', 'description']
             )
-            if not conn.entries:
+            if len(conn.entries) != 1:
                 return None
             entry = conn.entries[0]
-            uid = str(entry.uid)
-            group = self.get_user_group(uid) or 'sinhvien'
+            canonical_uid = str(entry.uid)
+            entry_dn = str(entry.entry_dn or '')
+            group = self.get_user_group(canonical_uid, user_dn=entry_dn) or 'sinhvien'
             return {
-                'uid': uid,
-                'cn': str(entry.cn) if entry.cn else uid,
-                'mail': str(entry.mail) if entry.mail else f"{uid}@ptit.edu.vn",
+                'uid': canonical_uid,
+                'cn': str(entry.cn) if entry.cn else canonical_uid,
+                'mail': str(entry.mail) if entry.mail else f"{canonical_uid}@ptit.edu.vn",
                 'group': group
             }
         finally:
@@ -319,11 +404,11 @@ class LDAPClient:
         Đặt lại mật khẩu cho tài khoản người dùng trên OpenLDAP.
         Tự động băm SSHA với muối ngẫu nhiên (RFC-compliant salted SHA-1).
         """
-        if not uid or not new_password:
+        if not _is_valid_ldap_str(uid, max_len=64) or not isinstance(new_password, str) or not new_password or '\x00' in new_password:
             return False
         conn = self._get_connection()
         try:
-            user_dn = f"uid={uid},{self.users_dn}"
+            user_dn = self._user_dn(uid)
             password_ssha = ssha_hash(new_password)
             conn.modify(user_dn, {'userPassword': [(MODIFY_REPLACE, [password_ssha])]})
             return conn.result.get('result') == 0

@@ -13,6 +13,7 @@ Kiểm thử bảo mật toàn diện cho cơ chế Session Cookie HttpOnly & Th
 """
 import os
 import sys
+import hashlib
 import secrets
 import urllib.parse
 import requests
@@ -200,15 +201,26 @@ def main():
     assert su1.get(f"{BASE_URL}/apps/qldt", allow_redirects=False).status_code == 200
     assert su2.get(f"{BASE_URL}/apps/elibrary", allow_redirects=False).status_code == 200
 
-    # Trigger forgot password and read latest token from DB? (DB stores hash, so read from reset_link in response html!)
+    # Trigger forgot password and confirm demo_reset_link is NOT leaked when DEMO_MODE=false
     s_fp = requests.Session()
     csrf_fp = get_csrf_requests(s_fp, f"{BASE_URL}/forgot-password")
     r_fp = s_fp.post(f"{BASE_URL}/forgot-password", data={"csrf_token": csrf_fp, "identifier": test_uid})
     assert r_fp.status_code == 200
-    import re
-    m = re.search(r"reset-password\?token=([A-Za-z0-9_\-]+)", r_fp.text)
-    assert m, "Không tìm thấy demo reset_link để test!"
-    reset_token = m.group(1)
+    assert "/reset-password?token=" not in r_fp.text, "LỖ HỔNG: demo_reset_link bị lộ khi DEMO_MODE=false!"
+
+    # Insert test reset token hash directly into DB (independent of DEMO_MODE)
+    reset_token = secrets.token_urlsafe(32)
+    reset_token_hash = hashlib.sha256(reset_token.encode("utf-8")).hexdigest()
+    with conn.cursor() as cur:
+        cur.execute(
+            "UPDATE password_reset_tokens SET is_used = 1, used_at = NOW() WHERE username = %s AND is_used = 0",
+            (test_uid,),
+        )
+        cur.execute(
+            "INSERT INTO password_reset_tokens (username, email, token_hash, expires_at, ip_address) "
+            "VALUES (%s, %s, %s, DATE_ADD(NOW(), INTERVAL 15 MINUTE), %s)",
+            (test_uid, test_mail, reset_token_hash, "127.0.0.1"),
+        )
 
     csrf_rp = get_csrf_requests(s_fp, f"{BASE_URL}/reset-password?token={reset_token}")
     r_rp = s_fp.post(f"{BASE_URL}/reset-password?token={reset_token}", data={

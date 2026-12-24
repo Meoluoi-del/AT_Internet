@@ -9,6 +9,7 @@ except ImportError:
 import pymysql
 from pymysql.cursors import DictCursor
 from config import Config
+from mfa import encrypt_mfa_secret, decrypt_mfa_secret, is_encrypted_mfa_secret
 
 logger = logging.getLogger(__name__)
 
@@ -107,7 +108,7 @@ class DBManager:
         conn = get_db_connection()
         try:
             with conn.cursor() as cursor:
-                cursor.execute("SELECT * FROM audit_logs ORDER BY created_at DESC LIMIT %s", (limit,))
+                cursor.execute("SELECT * FROM audit_logs ORDER BY created_at DESC, id DESC LIMIT %s", (limit,))
                 return cursor.fetchall()
         finally:
             conn.close()
@@ -295,12 +296,20 @@ class DBManager:
         try:
             with conn.cursor() as cursor:
                 cursor.execute("SELECT * FROM user_mfa WHERE username = %s", (username,))
-                return cursor.fetchone()
+                row = cursor.fetchone()
+                if row and row.get('secret_key'):
+                    try:
+                        row['secret_key'] = decrypt_mfa_secret(row['secret_key'])
+                    except ValueError as exc:
+                        logger.error("[MFA] Không thể giải mã secret_key cho '%s': %s", username, exc)
+                        row['secret_key'] = ''
+                return row
         finally:
             conn.close()
 
     @staticmethod
     def save_user_mfa(username: str, secret_key: str, is_enabled: int = 0):
+        encrypted_secret = encrypt_mfa_secret(secret_key)
         conn = get_db_connection()
         try:
             with conn.cursor() as cursor:
@@ -308,8 +317,56 @@ class DBManager:
                     INSERT INTO user_mfa (username, secret_key, is_enabled)
                     VALUES (%s, %s, %s)
                     ON DUPLICATE KEY UPDATE secret_key = VALUES(secret_key), is_enabled = VALUES(is_enabled)
-                """, (username, secret_key, is_enabled))
+                """, (username, encrypted_secret, is_enabled))
                 return True
+        finally:
+            conn.close()
+
+    @staticmethod
+    def ensure_user_mfa_schema():
+        """Đảm bảo cột user_mfa.secret_key đủ rộng (VARCHAR(512)) để lưu khóa mã hóa Fernet enc:v1:."""
+        conn = get_db_connection()
+        try:
+            with conn.cursor() as cursor:
+                cursor.execute("""
+                    SELECT CHARACTER_MAXIMUM_LENGTH AS max_len
+                    FROM INFORMATION_SCHEMA.COLUMNS
+                    WHERE TABLE_SCHEMA = %s
+                      AND TABLE_NAME = 'user_mfa'
+                      AND COLUMN_NAME = 'secret_key'
+                """, (Config.DB_NAME,))
+                col = cursor.fetchone()
+                if col and (col.get('max_len') or 0) < 512:
+                    cursor.execute("ALTER TABLE user_mfa MODIFY COLUMN secret_key VARCHAR(512) NOT NULL")
+                    logger.info(
+                        "[MFA] Đã nâng cấp cột user_mfa.secret_key từ VARCHAR(%s) lên VARCHAR(512).",
+                        col.get('max_len'),
+                    )
+        finally:
+            conn.close()
+
+    @staticmethod
+    def migrate_plaintext_mfa_secrets() -> int:
+        """Mã hóa toàn bộ bản ghi user_mfa.secret_key cũ chưa có tiền tố enc:v1:."""
+        DBManager.ensure_user_mfa_schema()
+        conn = get_db_connection()
+        migrated = 0
+        try:
+            with conn.cursor() as cursor:
+                cursor.execute("SELECT id, username, secret_key FROM user_mfa")
+                rows = cursor.fetchall() or []
+                for row in rows:
+                    raw_secret = row.get('secret_key') or ''
+                    if raw_secret and not is_encrypted_mfa_secret(raw_secret):
+                        enc = encrypt_mfa_secret(raw_secret)
+                        cursor.execute(
+                            "UPDATE user_mfa SET secret_key = %s WHERE id = %s",
+                            (enc, row['id']),
+                        )
+                        migrated += 1
+            if migrated:
+                logger.info("[MFA] Đã mã hóa %d bản ghi user_mfa.secret_key cũ sang định dạng enc:v1:.", migrated)
+            return migrated
         finally:
             conn.close()
 
@@ -325,10 +382,11 @@ class DBManager:
 
     @staticmethod
     def disable_user_mfa(username: str):
+        """Tắt MFA và xóa sạch secret cũ + trạng thái khóa/replay để lần bật lại luôn dùng khóa mới."""
         conn = get_db_connection()
         try:
             with conn.cursor() as cursor:
-                cursor.execute("UPDATE user_mfa SET is_enabled = 0 WHERE username = %s", (username,))
+                cursor.execute("DELETE FROM user_mfa WHERE username = %s", (username,))
                 return True
         finally:
             conn.close()
@@ -1269,6 +1327,35 @@ class DBManager:
             conn.close()
 
     @staticmethod
+    def _get_dummy_bcrypt_hash() -> str:
+        """Khởi tạo và lưu cache một bcrypt hash giả (cùng cost BCRYPT_ROUNDS) để chống Timing Enumeration."""
+        cached = getattr(DBManager, '_dummy_bcrypt_hash_cache', None)
+        if cached:
+            return cached
+        if bcrypt is None:
+            return ''
+        rounds = max(10, int(getattr(Config, 'BCRYPT_ROUNDS', 12)))
+        dummy = bcrypt.hashpw(b'nac_dummy_timing_equalizer_secret', bcrypt.gensalt(rounds=rounds)).decode('utf-8')
+        DBManager._dummy_bcrypt_hash_cache = dummy
+        return dummy
+
+    @staticmethod
+    def verify_dummy_dashboard_password(password: str = '') -> None:
+        """Thực hiện một phép bcrypt.checkpw() giả để cân bằng thời gian phản hồi khi user không tồn tại hoặc không dùng bcrypt."""
+        if bcrypt is None:
+            return
+        dummy_hash = DBManager._get_dummy_bcrypt_hash()
+        if not dummy_hash:
+            return
+        raw = (password or 'dummy').encode('utf-8')
+        if len(raw) > 72:
+            raw = raw[:72]
+        try:
+            bcrypt.checkpw(raw, dummy_hash.encode('utf-8'))
+        except (ValueError, TypeError):
+            pass
+
+    @staticmethod
     def verify_dashboard_user_credentials(username: str, password: str) -> dict:
         """Xác thực tài khoản quản trị/kiểm toán trong dashboard_users bằng bcrypt.checkpw()."""
         if not username or not password:
@@ -1283,6 +1370,7 @@ class DBManager:
                 """, (username.strip(),))
                 row = cursor.fetchone()
                 if not row:
+                    DBManager.verify_dummy_dashboard_password(password)
                     return None
                 if not DBManager.verify_dashboard_password(password, row.get('password_hash', '')):
                     return None

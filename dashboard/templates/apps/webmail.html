@@ -289,7 +289,7 @@
                         <button type="button" onclick="deleteCurrentEmail()" class="mail-icon-btn" title="Xóa thư này" aria-label="Xóa thư này">
                             <svg class="icon icon-sm" aria-hidden="true"><use href="#i-trash"/></svg>
                         </button>
-                        <button type="button" onclick="alert('Đã in thư thành công (Mock Print)')" class="mail-icon-btn" title="In thư" aria-label="In thư">
+                        <button type="button" onclick="alert(window.nacI18n ? window.nacI18n.t('Đã in thư thành công (Mock Print)') : 'Đã in thư thành công (Mock Print)')" class="mail-icon-btn" title="In thư" aria-label="In thư">
                             <svg class="icon icon-sm" aria-hidden="true"><use href="#i-print"/></svg>
                         </button>
                     </div>
@@ -372,7 +372,7 @@
                     <span>Gửi</span>
                     <svg class="icon icon-sm" aria-hidden="true"><use href="#i-send"/></svg>
                 </button>
-                <button type="button" onclick="alert('Đã đính kèm tệp tin')" class="mail-icon-btn" title="Đính kèm tệp" aria-label="Đính kèm tệp">
+                <button type="button" onclick="alert(window.nacI18n ? window.nacI18n.t('Đã đính kèm tệp tin') : 'Đã đính kèm tệp tin')" class="mail-icon-btn" title="Đính kèm tệp" aria-label="Đính kèm tệp">
                     <svg class="icon icon-sm" aria-hidden="true"><use href="#i-paperclip"/></svg>
                 </button>
             </div>
@@ -507,8 +507,7 @@
                 </div>
 
                 <div class="code-block">
-                    <div>* Token an toàn (32-bytes urlsafe): <span style="color:var(--warn);">{{ mail.token }}</span></div>
-                    <div style="margin-top:4px;">* Nếu nút trên không bấm được, truy cập link:</div>
+                    <div>* Nếu nút trên không bấm được, truy cập link:</div>
                     <div style="font-size:12px;overflow-wrap:anywhere;">{{ mail.reset_link }}</div>
                 </div>
 
@@ -665,7 +664,7 @@
         const msg = document.getElementById('compose-message').value.trim();
 
         if (!to) {
-            alert("Vui lòng nhập địa chỉ người nhận!");
+            alert(window.nacI18n ? window.nacI18n.t("Vui lòng nhập địa chỉ người nhận!") : "Vui lòng nhập địa chỉ người nhận!");
             return;
         }
 
@@ -741,7 +740,7 @@
     function deleteSelected() {
         const checked = document.querySelectorAll('.mail-checkbox:checked');
         if (checked.length === 0) {
-            alert("Vui lòng chọn ít nhất 1 thư để xóa.");
+            alert(window.nacI18n ? window.nacI18n.t("Vui lòng chọn ít nhất 1 thư để xóa.") : "Vui lòng chọn ít nhất 1 thư để xóa.");
             return;
         }
         checked.forEach(c => {

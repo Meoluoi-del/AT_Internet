@@ -1,3 +1,4 @@
+import re
 import time
 import threading
 import logging
@@ -5,6 +6,8 @@ from datetime import datetime, timedelta
 from config import Config
 from models import DBManager, get_db_connection
 from ldap_client import LDAPClient
+
+_SAFE_RADIUS_USER_RE = re.compile(r'^[a-zA-Z0-9_]{3,30}$')
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s [%(levelname)s] %(message)s')
 
@@ -59,8 +62,8 @@ class ActiveDefenseDetector:
                     username = row['username']
                     count = row['failed_count']
                     
-                    # Ignore empty or dedicated machine service accounts (chỉ bỏ qua radius-svc, admin01 vẫn được bảo vệ)
-                    if not username or username == 'radius-svc':
+                    # Bỏ qua tài khoản rỗng, service account hoặc chuỗi không khớp allowlist (tránh đẩy payload sang LDAPS)
+                    if not username or username == 'radius-svc' or not _SAFE_RADIUS_USER_RE.match(username):
                         continue
 
                     # Bỏ qua nếu tài khoản không tồn tại trong OpenLDAP
@@ -78,36 +81,32 @@ class ActiveDefenseDetector:
                         # 2. Thu hồi toàn bộ phiên SSO đang hoạt động của user (Instant SLO)
                         DBManager.terminate_sso_single_logout(username=username)
 
-                        # 3. Chặn luôn toàn bộ IP liên kết với tài khoản này
-                        blocked_ips = DBManager.block_user_ip(username=username, lock_minutes=1440)
-                        blocked_ips_str = ", ".join(blocked_ips) if blocked_ips else "N/A"
-
-                        # 4. Ghi nhận sự kiện cách ly vào quarantine_events (Append-Only)
+                        # 3. Ghi nhận sự kiện cách ly vào quarantine_events (Append-Only)
                         DBManager.record_quarantine_event(
                             username=username,
                             event_type='QUARANTINE',
-                            reason=f"Vượt ngưỡng brute-force {count} lần trong {Config.BRUTEFORCE_WINDOW_SECONDS}s. Thu hồi phiên SSO, chặn IP: {blocked_ips_str}",
+                            reason=f"Vượt ngưỡng brute-force {count} lần trong {Config.BRUTEFORCE_WINDOW_SECONDS}s. Cô lập VLAN 99 & thu hồi phiên SSO.",
                             failed_count=count,
                             source='SYSTEM_ACTIVE_DEFENSE',
                             previous_group=current_group
                         )
 
-                        # 5. Record in Audit Log (Hash-Chain)
+                        # 4. Record in Audit Log (Hash-Chain)
                         DBManager.add_audit_log(
                             actor="SYSTEM_ACTIVE_DEFENSE",
                             action="AUTO_QUARANTINE_BRUTEFORCE",
                             target=username,
                             old_val=f"Group: {current_group}",
-                            new_val=f"Group: quarantine (VLAN 99) | Blocked IPs: {blocked_ips_str}",
+                            new_val="Group: quarantine (VLAN 99) | Revoked SSO",
                             ip="127.0.0.1"
                         )
                         
-                        # 6. Add to recent alerts
+                        # 5. Add to recent alerts
                         alert_msg = {
                             'username': username,
                             'failed_count': count,
                             'time': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
-                            'action': f'Đã tự động cô lập vào nhóm quarantine (VLAN 99) & chặn IP ({blocked_ips_str})'
+                            'action': 'Đã tự động cô lập vào nhóm quarantine (VLAN 99) & thu hồi phiên SSO'
                         }
                         self.recent_alerts.insert(0, alert_msg)
                         if len(self.recent_alerts) > 20:
@@ -159,7 +158,7 @@ class ActiveDefenseDetector:
                 rows = cursor.fetchall()
                 for r in rows:
                     u = r['username']
-                    if not u or u == 'radius-svc':
+                    if not u or u == 'radius-svc' or not _SAFE_RADIUS_USER_RE.match(u):
                         continue
                     
                     # Bỏ qua tài khoản không tồn tại trong OpenLDAP (tránh cảnh báo user không có thật)

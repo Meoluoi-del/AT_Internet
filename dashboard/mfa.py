@@ -4,7 +4,78 @@ import hmac
 import hashlib
 import struct
 import base64
+import logging
 import urllib.parse
+from cryptography.fernet import Fernet, InvalidToken
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+from config import Config
+
+logger = logging.getLogger(__name__)
+
+MFA_ENC_PREFIX = 'enc:v1:'
+_HKDF_SALT = b'ptit-nac-mfa-secret-salt-v1'
+_HKDF_INFO = b'ptit-nac-mfa-secret-fernet-v1'
+_FALLBACK_WARNED = False
+
+
+def _derive_fernet_key(raw_key: str) -> bytes:
+    """Chấp nhận trực tiếp Fernet key hợp lệ hoặc dẫn xuất khóa 32-byte bằng HKDF-SHA256."""
+    raw_bytes = raw_key.encode('utf-8')
+    try:
+        Fernet(raw_bytes)
+        return raw_bytes
+    except (ValueError, TypeError):
+        hkdf = HKDF(
+            algorithm=hashes.SHA256(),
+            length=32,
+            salt=_HKDF_SALT,
+            info=_HKDF_INFO,
+        )
+        return base64.urlsafe_b64encode(hkdf.derive(raw_bytes))
+
+
+def _get_mfa_fernet() -> Fernet:
+    """Tạo đối tượng Fernet từ MFA_ENCRYPTION_KEY (ưu tiên) hoặc dẫn xuất HKDF từ SECRET_KEY."""
+    global _FALLBACK_WARNED
+    configured = (getattr(Config, 'MFA_ENCRYPTION_KEY', '') or '').strip()
+    if configured:
+        return Fernet(_derive_fernet_key(configured))
+    if not _FALLBACK_WARNED:
+        logger.warning(
+            "MFA_ENCRYPTION_KEY chưa được cấu hình; đang dẫn xuất khóa mã hóa MFA qua HKDF từ SECRET_KEY. "
+            "Khuyến nghị cấu hình riêng MFA_ENCRYPTION_KEY trong môi trường/.env."
+        )
+        _FALLBACK_WARNED = True
+    return Fernet(_derive_fernet_key(Config.SECRET_KEY))
+
+
+def is_encrypted_mfa_secret(value: str) -> bool:
+    """Kiểm tra giá trị secret_key đã ở định dạng mã hóa enc:v1: hay chưa."""
+    return isinstance(value, str) and value.startswith(MFA_ENC_PREFIX)
+
+
+def encrypt_mfa_secret(plaintext: str) -> str:
+    """Mã hóa TOTP secret_key bằng Fernet (AES-128-CBC + HMAC-SHA256) kèm tiền tố enc:v1:."""
+    if not plaintext or not isinstance(plaintext, str):
+        raise ValueError("MFA secret không hợp lệ.")
+    if is_encrypted_mfa_secret(plaintext):
+        return plaintext
+    token = _get_mfa_fernet().encrypt(plaintext.encode('utf-8')).decode('ascii')
+    return f"{MFA_ENC_PREFIX}{token}"
+
+
+def decrypt_mfa_secret(stored_value: str) -> str:
+    """Giải mã secret_key định dạng enc:v1:; giữ tương thích ngược với dữ liệu cũ dạng plaintext."""
+    if not stored_value or not isinstance(stored_value, str):
+        return stored_value
+    if not is_encrypted_mfa_secret(stored_value):
+        return stored_value
+    token = stored_value[len(MFA_ENC_PREFIX):].encode('ascii')
+    try:
+        return _get_mfa_fernet().decrypt(token).decode('utf-8')
+    except InvalidToken as exc:
+        raise ValueError("Không thể giải mã MFA secret_key (sai khóa mã hóa hoặc dữ liệu bị sửa đổi).") from exc
 
 def generate_secret() -> str:
     """Tạo khóa bí mật ngẫu nhiên Base32 chuẩn RFC 4648 (160-bit)."""
@@ -33,9 +104,9 @@ def verify_totp_detailed(secret_b32: str, code: str, window: int = 1, interval: 
           - 'REPLAY': Mã đúng nhưng đã được sử dụng trước đó (chống Replay Attack).
           - 'INVALID': Mã không khớp hoặc không đúng định dạng.
     """
-    if not code or len(code.strip()) != 6:
+    code = (code or '').strip()
+    if len(code) != 6 or not code.isdigit():
         return False, 'INVALID', None
-    code = code.strip()
     now = time.time()
     for step in range(-window, window + 1):
         target_time = now + (step * interval)

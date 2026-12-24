@@ -5,9 +5,18 @@ import hashlib
 import threading
 import urllib.parse
 import time
+import unicodedata
+from collections import deque
+from datetime import datetime, timezone, timedelta
 from functools import wraps
-from flask import Flask, render_template, request, redirect, url_for, flash, session, jsonify, abort, g, make_response
+from flask import Flask, render_template, request, redirect, url_for, flash as _flask_flash, session, jsonify, abort, g, make_response
 from flask.sessions import SessionInterface, SessionMixin
+from i18n import get_lang as get_ui_lang, translate_text as translate_ui_text
+
+
+def flash(message, category='message'):
+    """Wrapper flash() tự động dịch thông báo theo cookie nac_lang (mặc định 'vi')."""
+    return _flask_flash(translate_ui_text(message, get_ui_lang()), category)
 from config import Config
 from ldap_client import LDAPClient
 from models import DBManager, get_db_connection
@@ -18,7 +27,7 @@ from sso import (
     create_access_token, create_id_token,
     verify_pkce, hash_client_secret, verify_client_secret
 )
-from mailer import send_password_reset_email
+from mailer import send_password_reset_email, is_smtp_configured
 import hmac
 import re
 
@@ -27,6 +36,38 @@ from werkzeug.middleware.proxy_fix import ProxyFix
 app = Flask(__name__)
 app.config.from_object(Config)
 app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1, x_prefix=1)
+
+_VN_TZ = timezone(timedelta(hours=7))
+
+
+@app.template_filter('format_vn_time')
+def format_vn_time(value):
+    """Chuyển timestamp UTC lưu trong DB sang giờ Việt Nam (UTC+7) chỉ để hiển thị."""
+    if value is None:
+        return ''
+    dt = None
+    if isinstance(value, datetime):
+        dt = value
+    else:
+        raw = str(value).strip()
+        for fmt in ('%Y-%m-%d %H:%M:%S', '%Y-%m-%dT%H:%M:%S'):
+            try:
+                dt = datetime.strptime(raw[:19], fmt)
+                break
+            except ValueError:
+                continue
+        if dt is None:
+            return raw
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(_VN_TZ).strftime('%Y-%m-%d %H:%M:%S')
+
+if Config.DEMO_MODE:
+    app.logger.warning(
+        "CẢNH BÁO BẢO MẬT: DEMO_MODE=true đang bật! "
+        "Liên kết đặt lại mật khẩu và hộp thư mô phỏng có thể hiển thị trên giao diện. "
+        "KHÔNG BAO GIỜ bật DEMO_MODE trên môi trường production."
+    )
 
 def is_safe_redirect_url(target):
     """
@@ -75,6 +116,68 @@ def validate_password_policy(password: str) -> tuple:
         return False, err_msg
 
     return True, ""
+
+
+FULL_NAME_MIN_LEN = 2
+FULL_NAME_MAX_LEN = 64  # ub-common-name (RFC 4519 / X.520)
+UID_PATTERN = re.compile(r'^[a-z0-9_]{3,30}$')
+ALL_USER_GROUPS = {'sinhvien', 'giangvien', 'quantri', 'quarantine'}
+UNLOCK_TARGET_GROUPS = {'sinhvien', 'giangvien', 'quantri'}
+
+
+def validate_uid(uid: str) -> bool:
+    """Kiểm tra định dạng UID an toàn (chữ thường, số, gạch dưới, 3-30 ký tự)."""
+    return bool(uid and isinstance(uid, str) and UID_PATTERN.match(uid))
+
+
+def is_safe_ldap_identifier(value: str, max_len: int = 128) -> bool:
+    """Chặn sớm định danh chứa ký tự điều khiển (0x00-0x1F, 0x7F) hoặc vượt quá độ dài cho phép."""
+    if not value or not isinstance(value, str) or len(value) > max_len:
+        return False
+    return not any(ord(c) < 32 or ord(c) == 127 for c in value)
+# Cc: ký tự điều khiển, Cf: định dạng ẩn (zero-width, bidi override U+202E...),
+# Cs/Co/Cn: surrogate / private-use / chưa gán, Zl/Zp: ngắt dòng / ngắt đoạn Unicode
+_FORBIDDEN_NAME_CATEGORIES = {'Cc', 'Cf', 'Cs', 'Co', 'Cn', 'Zl', 'Zp'}
+_FORBIDDEN_NAME_CHARS = {'<', '>'}
+
+
+def validate_person_name(value, field_label: str = 'Họ và tên', required: bool = True,
+                         min_len: int = FULL_NAME_MIN_LEN, max_len: int = FULL_NAME_MAX_LEN) -> tuple:
+    """
+    Kiểm tra & chuẩn hóa trường tên người (cn / sn) trước khi ghi vào OpenLDAP (chống Stored XSS):
+    - Chuẩn hóa Unicode NFC, cắt khoảng trắng hai đầu, gộp khoảng trắng liên tiếp.
+    - Giới hạn độ dài (mặc định 2 - 64 ký tự).
+    - Chặn ký tự điều khiển / ký tự ẩn Unicode và ký tự thẻ HTML '<' '>'.
+    - Yêu cầu có ít nhất một chữ cái.
+    Trả về: (is_valid: bool, cleaned_value: str, error_message: str)
+    """
+    if value is None:
+        value = ''
+    if not isinstance(value, str):
+        return False, '', f'{field_label} không hợp lệ.'
+
+    normalized = unicodedata.normalize('NFC', value)
+
+    for ch in normalized:
+        if unicodedata.category(ch) in _FORBIDDEN_NAME_CATEGORIES:
+            return False, '', f'{field_label} chứa ký tự điều khiển hoặc ký tự ẩn không được phép.'
+        if ch in _FORBIDDEN_NAME_CHARS:
+            return False, '', f'{field_label} không được chứa ký tự thẻ HTML "<" hoặc ">".'
+
+    cleaned = re.sub(r'\s+', ' ', normalized).strip()
+
+    if not cleaned:
+        if required:
+            return False, '', f'{field_label} không được để trống.'
+        return True, '', ''
+
+    if len(cleaned) < min_len or len(cleaned) > max_len:
+        return False, '', f'{field_label} phải có độ dài từ {min_len} đến {max_len} ký tự (hiện có: {len(cleaned)}).'
+
+    if not any(ch.isalpha() for ch in cleaned):
+        return False, '', f'{field_label} phải chứa ít nhất một chữ cái.'
+
+    return True, cleaned, ''
 
 # ====================================================================
 # SECURE COOKIE-ONLY SERVER-SIDE SESSION (HTTPONLY, NO URL SID, TIMEOUT & REVOCATION)
@@ -613,6 +716,21 @@ try:
 except Exception as _seed_err:
     app.logger.error("Không thể khởi tạo bảng dashboard_users lúc khởi động: %s", _seed_err)
 
+# Mã hóa 1 lần các bản ghi user_mfa.secret_key cũ dạng plaintext sang enc:v1:
+try:
+    DBManager.migrate_plaintext_mfa_secrets()
+except Exception as _mfa_mig_err:
+    app.logger.error("Không thể migrate mã hóa user_mfa.secret_key lúc khởi động: %s", _mfa_mig_err)
+
+# Pre-warm dummy bcrypt hash để cân bằng thời gian phản hồi trên /login (chống Timing Enumeration)
+try:
+    DBManager._get_dummy_bcrypt_hash()
+except Exception:
+    pass
+
+LOGIN_FAILED_MESSAGE = 'Tên đăng nhập hoặc mật khẩu không chính xác.'
+LOGIN_LOCKED_MESSAGE = 'Bạn đã nhập sai quá số lần cho phép! Quyền đăng nhập tạm thời bị khóa trong 60 phút.'
+
 
 def is_ip_whitelisted(client_ip: str) -> bool:
     """Kiểm tra IP có thuộc danh sách ADMIN_IP_WHITELIST cấu hình trong .env (hỗ trợ IP đơn và CIDR)."""
@@ -698,7 +816,8 @@ def inject_global_data():
         'current_user': session.get('username', ''),
         'current_role': session.get('role', ''),
         'active_alerts': detector_instance.recent_alerts,
-        'csrf_token': get_csrf_token
+        'csrf_token': get_csrf_token,
+        'current_lang': get_ui_lang()
     }
 
 # ==========================================================
@@ -734,8 +853,15 @@ def register():
             flash('Vui lòng điền đầy đủ tất cả các trường thông tin bắt buộc.', 'warning')
             return render_template('register.html', uid=uid, cn=cn, mail=mail, group=group)
 
+        # 1b. Kiểm tra Họ và tên (độ dài, ký tự điều khiển, thẻ HTML < >) chống Stored XSS
+        is_valid_cn, cleaned_cn, cn_err = validate_person_name(cn, 'Họ và tên')
+        if not is_valid_cn:
+            flash(cn_err, 'warning')
+            return render_template('register.html', uid=uid, cn='', mail=mail, group=group)
+        cn = cleaned_cn
+
         # 2. Kiểm tra định dạng UID (chữ thường, số, gạch dưới, 3-30 ký tự)
-        if not re.match(r'^[a-z0-9_]{3,30}$', uid):
+        if not validate_uid(uid):
             flash('Tên đăng nhập không hợp lệ. Chỉ chấp nhận chữ cái thường, số và dấu gạch dưới (3 - 30 ký tự).', 'warning')
             return render_template('register.html', uid=uid, cn=cn, mail=mail, group=group)
 
@@ -799,8 +925,54 @@ def register():
 
     return render_template('register.html', group='sinhvien')
 
-# Hộp thư gửi ra mô phỏng (hỗ trợ hiển thị trên PTIT Webmail và kiểm thử tự động)
-SIMULATED_OUTBOX = []
+# Hộp thư gửi ra mô phỏng (chỉ sử dụng khi Config.DEMO_MODE=True, giới hạn 50 bản ghi tránh rò rỉ RAM)
+SIMULATED_OUTBOX = deque(maxlen=50)
+SIMULATED_OUTBOX_LOCK = threading.Lock()
+
+PASSWORD_RESET_UNIFIED_MESSAGE = (
+    'Nếu tài khoản tồn tại trong hệ thống, hướng dẫn khôi phục mật khẩu đã được gửi đến email đăng ký của bạn.'
+)
+
+
+def get_public_base_url() -> str:
+    """Trả về URL công khai cố định để sinh liên kết bảo mật (chống Host / X-Forwarded-Host Poisoning)."""
+    configured = (getattr(Config, 'PUBLIC_BASE_URL', '') or getattr(Config, 'OIDC_ISSUER', '') or '').strip().rstrip('/')
+    if configured:
+        return configured
+    app.logger.warning(
+        "PUBLIC_BASE_URL và OIDC_ISSUER chưa được cấu hình; dùng mặc định http://127.0.0.1:5000 để tránh Host Header Poisoning."
+    )
+    return 'http://127.0.0.1:5000'
+
+
+def _remove_from_outbox(reset_token: str = None, username: str = None):
+    """Xóa các bản ghi đặt lại mật khẩu tương ứng khỏi hộp thư mô phỏng (thread-safe)."""
+    with SIMULATED_OUTBOX_LOCK:
+        kept = [
+            rec for rec in SIMULATED_OUTBOX
+            if not (
+                (reset_token and f"token={reset_token}" in rec.get('reset_link', ''))
+                or (username and rec.get('username') == username)
+            )
+        ]
+        SIMULATED_OUTBOX.clear()
+        SIMULATED_OUTBOX.extend(kept)
+
+
+def _send_reset_email_async(to_email: str, username: str, reset_link: str, expires_minutes: int):
+    """Gửi email đặt lại mật khẩu ở luồng nền để tránh rò rỉ tồn tại tài khoản qua thời gian phản hồi."""
+    try:
+        sent_ok, mail_msg = send_password_reset_email(
+            to_email=to_email,
+            username=username,
+            reset_link=reset_link,
+            expires_minutes=expires_minutes
+        )
+        if not sent_ok:
+            app.logger.warning(f"[MAILER] Gửi email reset nền thất bại cho '{username}': {mail_msg}")
+    except Exception as exc:
+        app.logger.warning(f"[MAILER] Lỗi ngoại lệ khi gửi email reset nền cho '{username}': {exc}")
+
 
 @app.route('/forgot-password', methods=['GET', 'POST'])
 def forgot_password():
@@ -815,18 +987,41 @@ def forgot_password():
         return redirect(url_for('login'))
 
     if request.method == 'POST':
-        identifier = request.form.get('identifier', '').strip()
+        raw_identifier = request.form.get('identifier', '')
+        identifier = raw_identifier.strip()
         if not identifier:
             flash('Vui lòng nhập Tên đăng nhập hoặc Email trường @ptit.edu.vn.', 'warning')
             return render_template('forgot_password.html')
 
-        # 2. Tra cứu người dùng trong OpenLDAP
+        # 2. Chặn sớm ký tự điều khiển (trên input thô) / quá dài trước khi truy vấn OpenLDAP
+        if not is_safe_ldap_identifier(raw_identifier, max_len=128):
+            safe_target = ''.join(c for c in identifier[:128] if ord(c) >= 32 and ord(c) != 127) or 'INVALID'
+            DBManager.add_audit_log(
+                actor=client_ip,
+                action="PASSWORD_RESET_REQUESTED_UNKNOWN",
+                target=safe_target,
+                old_val="",
+                new_val="Yêu cầu đặt lại mật khẩu chứa định danh không hợp lệ",
+                ip=client_ip
+            )
+            flash(PASSWORD_RESET_UNIFIED_MESSAGE, 'info')
+            return render_template('forgot_password.html', email_sent=True, demo_reset_link=None)
+
+        # 3. Tra cứu người dùng trong OpenLDAP
         user_info = ldap_client.get_user_by_email_or_uid(identifier)
 
-        # Chống User Enumeration: Nếu không tìm thấy, vẫn báo thành công chung chung để bảo mật
+        # Chống User Enumeration: Giữ nguyên phản hồi, flash, và trạng thái giao diện khi không tìm thấy
         if not user_info:
-            flash('Nếu tài khoản tồn tại trong hệ thống, hướng dẫn khôi phục mật khẩu đã được gửi đến email đăng ký của bạn.', 'info')
-            return render_template('forgot_password.html', email_sent=True, target_email=identifier)
+            DBManager.add_audit_log(
+                actor=client_ip,
+                action="PASSWORD_RESET_REQUESTED_UNKNOWN",
+                target=identifier[:128],
+                old_val="",
+                new_val="Yêu cầu đặt lại mật khẩu cho định danh không tồn tại",
+                ip=client_ip
+            )
+            flash(PASSWORD_RESET_UNIFIED_MESSAGE, 'info')
+            return render_template('forgot_password.html', email_sent=True, demo_reset_link=None)
 
         username = user_info['uid']
         email = user_info.get('mail') or f"{username}@ptit.edu.vn"
@@ -843,46 +1038,65 @@ def forgot_password():
             ip_address=client_ip
         )
 
-        # 5. Tạo đường dẫn liên kết xác thực khôi phục mật khẩu
-        reset_link = url_for('reset_password', token=raw_token, _external=True)
+        # 5. Tạo đường dẫn xác thực từ URL công khai cố định (chống Host Header Poisoning)
+        reset_link = f"{get_public_base_url()}{url_for('reset_password', token=raw_token)}"
 
-        # 6. Gửi Email THỰC TẾ qua SMTP (nếu được cấu hình trong .env)
-        sent_real, mail_msg = send_password_reset_email(
-            to_email=email,
-            username=username,
-            reset_link=reset_link,
-            expires_minutes=15
-        )
+        # 6. Gửi Email SMTP (nền khi tắt demo để chống timing enumeration) & xử lý Demo Mode
+        smtp_ready = is_smtp_configured()
+        demo_reset_link = None
+        audit_mail_state = "SMTP: disabled"
 
-        # 7. Đồng thời lưu vào Hộp thư mô phỏng (cho PTIT Webmail và kịch bản demo lab)
-        email_record = {
-            'to': email,
-            'username': username,
-            'subject': '[PTIT IT Security] Yêu cầu đặt lại mật khẩu tài khoản mạng & SSO',
-            'reset_link': reset_link,
-            'token': raw_token,
-            'sent_at': time.strftime('%H:%M:%S %d/%m/%Y'),
-            'expires_in': '15 phút',
-            'is_real_smtp': sent_real
-        }
-        SIMULATED_OUTBOX.append(email_record)
+        if Config.DEMO_MODE:
+            if smtp_ready:
+                sent_real, _ = send_password_reset_email(
+                    to_email=email,
+                    username=username,
+                    reset_link=reset_link,
+                    expires_minutes=15
+                )
+            else:
+                sent_real = False
 
-        # 8. Ghi nhận vào nhật ký kiểm toán Audit Log (chống chối bỏ)
+            if not sent_real:
+                email_record = {
+                    'to': email,
+                    'username': username,
+                    'subject': '[PTIT IT Security] Yêu cầu đặt lại mật khẩu tài khoản mạng & SSO',
+                    'reset_link': reset_link,
+                    'sent_at': time.strftime('%H:%M:%S %d/%m/%Y'),
+                    'expires_in': '15 phút',
+                    'is_real_smtp': False
+                }
+                with SIMULATED_OUTBOX_LOCK:
+                    SIMULATED_OUTBOX.append(email_record)
+                demo_reset_link = reset_link
+                audit_mail_state = "Real SMTP: False, Demo Outbox: True"
+            else:
+                audit_mail_state = "Real SMTP: True, Demo Outbox: False"
+        else:
+            if smtp_ready:
+                threading.Thread(
+                    target=_send_reset_email_async,
+                    args=(email, username, reset_link, 15),
+                    daemon=True
+                ).start()
+                audit_mail_state = "Real SMTP: queued_async, Demo Outbox: False"
+            else:
+                audit_mail_state = "Real SMTP: False (disabled), Demo Outbox: False"
+
+        # 7. Ghi nhận vào nhật ký kiểm toán Audit Log (chống chối bỏ)
         DBManager.add_audit_log(
             actor=client_ip,
             action="PASSWORD_RESET_REQUESTED",
             target=username,
             old_val="",
-            new_val=f"Tạo liên kết đổi mật khẩu gửi tới {email} (Real SMTP: {sent_real}, TTL: 15m)",
+            new_val=f"Tạo liên kết đổi mật khẩu gửi tới {email} ({audit_mail_state}, TTL: 15m)",
             ip=client_ip
         )
 
-        if sent_real:
-            flash(f'Thư xác thực khôi phục mật khẩu đã được gửi đến hộp thư Email thật của bạn ({email})! Vui lòng kiểm tra Hộp thư đến (hoặc thư mục Spam/Quảng cáo).', 'success')
-        else:
-            flash(f'Liên kết đặt lại mật khẩu đã được tạo thành công cho {email}! (Chế độ mô phỏng Lab)', 'success')
-
-        return render_template('forgot_password.html', email_sent=True, target_email=email, demo_reset_link=reset_link, is_real_smtp=sent_real)
+        # Thống nhất thông báo flash và giao diện giữa user tồn tại / không tồn tại
+        flash(PASSWORD_RESET_UNIFIED_MESSAGE, 'info')
+        return render_template('forgot_password.html', email_sent=True, demo_reset_link=demo_reset_link)
 
     return render_template('forgot_password.html', email_sent=False)
 
@@ -939,6 +1153,7 @@ def reset_password():
 
         # 4. Đánh dấu Token đã sử dụng xong (ngăn chặn tấn công dùng lại - Replay Attack)
         DBManager.mark_password_reset_token_used(token_id)
+        _remove_from_outbox(reset_token=raw_token, username=username)
 
         # 5. Thu hồi toàn bộ phiên SSO & ứng dụng vệ tinh đang hoạt động của user này
         revoked_count = DBManager.terminate_sso_single_logout(username=username, revoke_all=True)
@@ -993,8 +1208,25 @@ def login():
             return render_template('login.html', is_ip_blocked=True, lock_minutes=ip_lock['minutes_left'], blocked_target_user=target_user)
 
     if request.method == 'POST':
-        username = request.form.get('username', '').strip()
+        raw_username = request.form.get('username', '')
+        username = raw_username.strip()
         password = request.form.get('password', '').strip()
+
+        # Chặn sớm định danh chứa ký tự điều khiển (trên input thô) hoặc quá dài (vẫn cân bằng thời gian bcrypt)
+        if not is_safe_ldap_identifier(raw_username, max_len=128):
+            DBManager.verify_dummy_dashboard_password(password)
+            safe_u = ''.join(c for c in username[:64] if ord(c) >= 32 and ord(c) != 127) or 'INVALID'
+            ip_fail_info = DBManager.record_dashboard_ip_failure(client_ip, target_user=safe_u, max_attempts=5, lock_minutes=60)
+            DBManager.add_audit_log(
+                actor="UNKNOWN",
+                action="DASHBOARD_LOGIN_FAILED",
+                target="DASHBOARD",
+                old_value=f"Định danh không hợp lệ: {safe_u}",
+                new_value=f"IP {client_ip} thử sai {ip_fail_info['failed_attempts']}/5",
+                ip=client_ip
+            )
+            flash(LOGIN_LOCKED_MESSAGE if ip_fail_info['is_blocked'] else LOGIN_FAILED_MESSAGE, 'danger')
+            return render_template('login.html')
 
         # Kiểm tra xem Tài khoản username có tồn tại trong hệ thống (dashboard_users hoặc OpenLDAP) hay không
         dash_user = DBManager.get_dashboard_user(username)
@@ -1002,11 +1234,15 @@ def login():
         is_ldap_user = False
         ldap_info = None
 
-        if not is_admin_user:
+        if is_admin_user:
+            username = dash_user['username']
+        else:
             try:
-                if ldap_client.user_exists(username):
+                ldap_info = ldap_client.get_user_info(username)
+                if ldap_info:
                     is_ldap_user = True
-                    ldap_info = ldap_client.get_user_info(username)
+                    # Chuẩn hóa về uid gốc trong OpenLDAP (tránh lệch hoa-thường như SV_AN vs sv_an)
+                    username = ldap_info['uid']
             except Exception:
                 is_ldap_user = False
 
@@ -1024,7 +1260,7 @@ def login():
                     new_val=f"Tài khoản đang bị khóa. Còn {acc_lock['minutes_left']} phút.",
                     ip=client_ip
                 )
-                flash(f'Tài khoản {username} đang bị tạm khóa. Vui lòng thử lại sau {acc_lock["minutes_left"]} phút!', 'danger')
+                flash(f'Tài khoản hoặc địa chỉ IP đang bị tạm khóa. Vui lòng thử lại sau {acc_lock["minutes_left"]} phút.', 'danger')
                 return render_template('login.html', is_account_locked=True, lock_minutes=acc_lock['minutes_left'])
 
         # 3. Kiểm tra thông tin xác thực
@@ -1053,6 +1289,12 @@ def login():
                     user_group = ldap_info.get('group', 'sinhvien')
                     user_vlan = ldap_info.get('vlan', '20')
                     user_email = ldap_info.get('mail', f"{username}@ptit.edu.vn")
+            else:
+                # Cân bằng thời gian phản hồi với nhánh bcrypt của tài khoản quản trị
+                DBManager.verify_dummy_dashboard_password(password)
+        else:
+            # Dummy bcrypt.checkpw khi user không tồn tại để chống Timing Enumeration
+            DBManager.verify_dummy_dashboard_password(password)
 
         if auth_success:
             # Đăng nhập hợp lệ -> Giải phóng số lần sai của IP và tài khoản
@@ -1132,7 +1374,7 @@ def login():
                         new_value=f"Chặn địa chỉ IP {client_ip} trong 60 phút",
                         ip=client_ip
                     )
-                    flash('Bạn đã nhập sai mật khẩu quá 5 lần! Tài khoản và địa chỉ IP của bạn đã bị khóa trong 1 tiếng.', 'danger')
+                    flash(LOGIN_LOCKED_MESSAGE, 'danger')
                 else:
                     rem = fail_info['remaining_attempts']
                     DBManager.add_audit_log(
@@ -1143,7 +1385,7 @@ def login():
                         new_value=f"Còn {rem} lần thử trước khi bị khóa",
                         ip=client_ip
                     )
-                    flash(f'Sai tên đăng nhập hoặc mật khẩu! Bạn còn {rem} lần thử trước khi tài khoản bị khóa.', 'danger')
+                    flash(LOGIN_FAILED_MESSAGE, 'danger')
             else:
                 # Tài khoản KHÔNG TỒN TẠI:
                 # Tuyệt đối không tạo bản ghi khóa cho tài khoản ảo, chỉ ghi nhận thất bại cho IP
@@ -1157,7 +1399,7 @@ def login():
                         new_value=f"Chặn địa chỉ IP {client_ip} trong 60 phút",
                         ip=client_ip
                     )
-                    flash('Địa chỉ IP của bạn đã bị tạm khóa 1 tiếng do nhập sai quá 5 lần!', 'danger')
+                    flash(LOGIN_LOCKED_MESSAGE, 'danger')
                 else:
                     DBManager.add_audit_log(
                         actor="UNKNOWN",
@@ -1167,7 +1409,7 @@ def login():
                         new_value=f"IP {client_ip} thử sai {ip_fail_info['failed_attempts']}/5",
                         ip=client_ip
                     )
-                    flash('Sai tên đăng nhập hoặc mật khẩu!', 'danger')
+                    flash(LOGIN_FAILED_MESSAGE, 'danger')
 
     return render_template('login.html')
 
@@ -1203,7 +1445,7 @@ def mfa_verify():
                 actor=username,
                 action="MFA_REPLAY_ATTEMPT",
                 target="SYSTEM",
-                old_val=f"Replayed OTP code: {code}",
+                old_val="Phát hiện dùng lại mã OTP trong cùng chu kỳ 30 giây",
                 ip=request.remote_addr
             )
             flash('Mã xác thực này đã được sử dụng trước đó! Vui lòng đợi mã mới (chu kỳ 30 giây tiếp theo) trên ứng dụng Authenticator.', 'warning')
@@ -1285,15 +1527,36 @@ def mfa_setup():
     """Cài đặt và Quản lý Xác thực Đa nhân tố (MFA TOTP) cho tài khoản đang đăng nhập."""
     username = session.get('username')
     mfa_record = DBManager.get_user_mfa(username)
+    lock_info = DBManager.check_mfa_lock(username)
 
     if request.method == 'POST':
         action = request.form.get('action')
         if action == 'enable':
+            # Chỉ cho phép bật MFA dựa trên secret_key sinh phía server trong DB (is_enabled=0)
+            if not mfa_record or mfa_record.get('is_enabled'):
+                flash('Không thể kích hoạt MFA: trạng thái MFA hiện tại không hợp lệ hoặc đã được bật trước đó.', 'warning')
+                return redirect(url_for('mfa_setup'))
+            if lock_info['is_locked']:
+                flash(f"Tài khoản đang bị tạm khóa xác thực MFA! Vui lòng thử lại sau {lock_info['minutes_left']} phút.", 'danger')
+                return redirect(url_for('mfa_setup'))
+
             code = request.form.get('code', '').strip()
-            secret = request.form.get('secret_key', '').strip()
-            is_valid, reason, matched_step = verify_totp_detailed(secret, code)
+            secret = mfa_record.get('secret_key') or ''
+            is_valid, reason, matched_step = verify_totp_detailed(
+                secret, code, last_verified_step=mfa_record.get('last_verified_step')
+            )
+            if reason == 'REPLAY':
+                DBManager.add_audit_log(
+                    actor=username,
+                    action="MFA_REPLAY_ATTEMPT",
+                    target=username,
+                    old_val="Phát hiện dùng lại mã OTP khi kích hoạt MFA",
+                    ip=request.remote_addr
+                )
+                flash('Mã xác thực này đã được sử dụng trước đó! Vui lòng đợi mã mới (chu kỳ 30 giây tiếp theo).', 'warning')
+                return redirect(url_for('mfa_setup'))
             if is_valid:
-                DBManager.save_user_mfa(username, secret, is_enabled=1)
+                DBManager.enable_user_mfa(username)
                 DBManager.record_mfa_success(username, matched_step)
                 DBManager.add_audit_log(
                     actor=username,
@@ -1304,32 +1567,111 @@ def mfa_setup():
                 )
                 flash('Chúc mừng! Bạn đã kích hoạt thành công Xác thực đa nhân tố (MFA). Mọi lần đăng nhập sau sẽ yêu cầu mã OTP.', 'success')
                 return redirect(url_for('mfa_setup'))
+
+            fail_info = DBManager.record_mfa_failed_attempt(username, max_attempts=3, lock_minutes=10)
+            if fail_info['is_locked']:
+                DBManager.add_audit_log(
+                    actor=username,
+                    action="MFA_LOCKED",
+                    target=username,
+                    old_val=f"Nhập sai OTP kích hoạt MFA {fail_info['failed_attempts']} lần liên tiếp",
+                    new_value=f"Khóa MFA trong {fail_info['lock_minutes']} phút",
+                    ip=request.remote_addr
+                )
+                flash(f"Bạn đã nhập sai mã OTP quá 3 lần! Chức năng MFA bị tạm khóa trong {fail_info['lock_minutes']} phút.", 'danger')
             else:
-                flash('Mã OTP 6 chữ số không khớp! Vui lòng kiểm tra lại giờ hệ thống và nhập mã mới.', 'danger')
-        elif action == 'disable':
-            DBManager.disable_user_mfa(username)
-            DBManager.add_audit_log(
-                actor=username,
-                action="DISABLE_MFA",
-                target=username,
-                old_val="Đã tắt MFA",
-                ip=request.remote_addr
-            )
-            flash('Đã tắt Xác thực đa nhân tố (MFA) cho tài khoản của bạn.', 'warning')
+                DBManager.add_audit_log(
+                    actor=username,
+                    action="MFA_ENABLE_FAILED",
+                    target=username,
+                    old_val="Invalid TOTP during MFA enable",
+                    new_value=f"Lần sai thứ {fail_info['failed_attempts']}/3",
+                    ip=request.remote_addr
+                )
+                flash(f"Mã OTP 6 chữ số không khớp! Bạn còn {fail_info['remaining_attempts']} lần thử trước khi bị khóa 10 phút.", 'danger')
             return redirect(url_for('mfa_setup'))
 
-    # Chuẩn bị Secret Key
+        elif action == 'disable':
+            if not mfa_record or not mfa_record.get('is_enabled'):
+                flash('MFA hiện chưa được kích hoạt cho tài khoản của bạn.', 'warning')
+                return redirect(url_for('mfa_setup'))
+            if lock_info['is_locked']:
+                flash(f"Tài khoản đang bị tạm khóa xác thực MFA! Vui lòng thử lại sau {lock_info['minutes_left']} phút.", 'danger')
+                return redirect(url_for('mfa_setup'))
+
+            code = request.form.get('code', '').strip()
+            secret = mfa_record.get('secret_key') or ''
+            is_valid, reason, matched_step = verify_totp_detailed(
+                secret, code, last_verified_step=mfa_record.get('last_verified_step')
+            )
+            if reason == 'REPLAY':
+                DBManager.add_audit_log(
+                    actor=username,
+                    action="MFA_REPLAY_ATTEMPT",
+                    target=username,
+                    old_val="Phát hiện dùng lại mã OTP khi tắt MFA",
+                    ip=request.remote_addr
+                )
+                flash('Mã xác thực này đã được sử dụng trước đó! Vui lòng đợi mã OTP mới (chu kỳ 30 giây tiếp theo) để tắt MFA.', 'warning')
+                return redirect(url_for('mfa_setup'))
+            if is_valid:
+                DBManager.disable_user_mfa(username)
+                DBManager.add_audit_log(
+                    actor=username,
+                    action="DISABLE_MFA",
+                    target=username,
+                    old_val="Đã tắt MFA sau khi xác thực OTP và xóa khóa cũ",
+                    ip=request.remote_addr
+                )
+                flash('Đã tắt Xác thực đa nhân tố (MFA) và hủy khóa cũ cho tài khoản của bạn.', 'warning')
+                return redirect(url_for('mfa_setup'))
+
+            fail_info = DBManager.record_mfa_failed_attempt(username, max_attempts=3, lock_minutes=10)
+            if fail_info['is_locked']:
+                DBManager.add_audit_log(
+                    actor=username,
+                    action="MFA_LOCKED",
+                    target=username,
+                    old_val=f"Nhập sai OTP tắt MFA {fail_info['failed_attempts']} lần liên tiếp",
+                    new_value=f"Khóa MFA trong {fail_info['lock_minutes']} phút",
+                    ip=request.remote_addr
+                )
+                flash(f"Bạn đã nhập sai mã OTP quá 3 lần! Chức năng MFA bị tạm khóa trong {fail_info['lock_minutes']} phút.", 'danger')
+            else:
+                DBManager.add_audit_log(
+                    actor=username,
+                    action="MFA_DISABLE_FAILED",
+                    target=username,
+                    old_val="Invalid TOTP during MFA disable",
+                    new_value=f"Lần sai thứ {fail_info['failed_attempts']}/3",
+                    ip=request.remote_addr
+                )
+                flash(f"Mã OTP 6 chữ số không đúng! Không thể tắt MFA. Bạn còn {fail_info['remaining_attempts']} lần thử.", 'danger')
+            return redirect(url_for('mfa_setup'))
+
+    # Chuẩn bị Secret Key (chỉ hiển thị secret và QR khi MFA chưa kích hoạt)
     if not mfa_record:
         fresh_secret = generate_secret()
         DBManager.save_user_mfa(username, fresh_secret, is_enabled=0)
         secret_key = fresh_secret
         is_enabled = False
-    else:
+        totp_uri = get_totp_uri(secret_key, username)
+    elif not mfa_record.get('is_enabled'):
         secret_key = mfa_record['secret_key']
-        is_enabled = bool(mfa_record['is_enabled'])
+        is_enabled = False
+        totp_uri = get_totp_uri(secret_key, username)
+    else:
+        secret_key = None
+        is_enabled = True
+        totp_uri = None
 
-    totp_uri = get_totp_uri(secret_key, username)
-    return render_template('mfa_setup.html', secret_key=secret_key, is_enabled=is_enabled, totp_uri=totp_uri)
+    return render_template(
+        'mfa_setup.html',
+        secret_key=secret_key,
+        is_enabled=is_enabled,
+        totp_uri=totp_uri,
+        lock_info=lock_info,
+    )
 
 # ==========================================================
 # SINGLE SIGN-ON (SSO) & OPENID CONNECT (OIDC) ENDPOINTS
@@ -1766,7 +2108,14 @@ def app_webmail():
         return err
     username = user_info.get('username') if user_info else ''
     user_email = user_info.get('email') if user_info else ''
-    user_reset_emails = [e for e in SIMULATED_OUTBOX if e.get('username') == username or e.get('to') == user_email]
+    user_reset_emails = []
+    if Config.DEMO_MODE:
+        with SIMULATED_OUTBOX_LOCK:
+            snapshot = list(SIMULATED_OUTBOX)
+        user_reset_emails = [
+            e for e in snapshot
+            if e.get('username') == username or e.get('to') == user_email
+        ]
     return render_template('apps/webmail.html', user=user_info, session_id=_session_fingerprint(session.sid), client_id='webmail', reset_emails=user_reset_emails)
 
 # ====================================================================
@@ -1938,7 +2287,7 @@ def users_list():
 @login_required
 @admin_required
 def user_create():
-    uid = request.form.get('uid', '').strip()
+    uid = request.form.get('uid', '').strip().lower()
     cn = request.form.get('cn', '').strip()
     sn = request.form.get('sn', '').strip()
     mail = request.form.get('mail', '').strip()
@@ -1948,6 +2297,33 @@ def user_create():
     if not uid or not cn or not password:
         flash('Vui lòng nhập đầy đủ Username, Họ tên và Mật khẩu.', 'warning')
         return redirect(url_for('users_list'))
+
+    # Kiểm tra định dạng UID (chống LDAP DN Injection & XSS)
+    if not validate_uid(uid):
+        flash('Tên đăng nhập (UID) không hợp lệ. Chỉ chấp nhận chữ cái thường, số và dấu gạch dưới (3 - 30 ký tự).', 'warning')
+        return redirect(url_for('users_list'))
+
+    # Kiểm tra nhóm phân quyền hợp lệ
+    if group_name not in ALL_USER_GROUPS:
+        flash('Nhóm phân quyền không hợp lệ.', 'danger')
+        return redirect(url_for('users_list'))
+
+    if mail and ('@' not in mail or '.' not in mail):
+        flash('Địa chỉ email không đúng định dạng.', 'warning')
+        return redirect(url_for('users_list'))
+
+    # Kiểm tra Họ và tên / Họ (SN) chống Stored XSS (độ dài, ký tự điều khiển, thẻ HTML < >)
+    is_valid_cn, cleaned_cn, cn_err = validate_person_name(cn, 'Họ và tên')
+    if not is_valid_cn:
+        flash(cn_err, 'warning')
+        return redirect(url_for('users_list'))
+    cn = cleaned_cn
+
+    is_valid_sn, cleaned_sn, sn_err = validate_person_name(sn, 'Họ (SN)', required=False, min_len=1)
+    if not is_valid_sn:
+        flash(sn_err, 'warning')
+        return redirect(url_for('users_list'))
+    sn = cleaned_sn
 
     # Kiểm tra chính sách mật khẩu mạnh (Tối thiểu 12 ký tự, hoa, thường, số, ký tự đặc biệt)
     is_valid_pw, pw_err = validate_password_policy(password)
@@ -1974,6 +2350,9 @@ def user_create():
 @login_required
 @admin_required
 def user_delete(uid):
+    if not validate_uid(uid):
+        flash('Tên đăng nhập (UID) không hợp lệ.', 'danger')
+        return redirect(url_for('users_list'))
     try:
         ldap_client.delete_user(uid)
         revoked_count = DBManager.terminate_sso_single_logout(username=uid, revoke_all=True)
@@ -1994,6 +2373,9 @@ def user_delete(uid):
 @login_required
 @admin_required
 def user_quarantine(uid):
+    if not validate_uid(uid):
+        flash('Tên đăng nhập (UID) không hợp lệ.', 'danger')
+        return redirect(url_for('users_list'))
     try:
         old_group = ldap_client.get_user_group(uid)
         ldap_client.quarantine_user(uid)
@@ -2002,15 +2384,11 @@ def user_quarantine(uid):
         revoked_count = DBManager.terminate_sso_single_logout(username=uid, revoke_all=True)
         app.session_interface.evict_user_sessions(uid)
 
-        # 2. Chặn luôn toàn bộ địa chỉ IP liên kết với tài khoản này
-        blocked_ips = DBManager.block_user_ip(username=uid, lock_minutes=1440)
-        blocked_ips_str = ", ".join(blocked_ips) if blocked_ips else "Không có IP nào được ghi nhận"
-
         # Ghi nhận sự kiện cách ly vào bảng quarantine_events (Append-only)
         DBManager.record_quarantine_event(
             username=uid,
             event_type='QUARANTINE',
-            reason=f'Cách ly thủ công bởi quản trị viên. Thu hồi {revoked_count} phiên SSO, chặn IP: {blocked_ips_str}',
+            reason=f'Cách ly thủ công bởi quản trị viên. Thu hồi {revoked_count} phiên SSO.',
             failed_count=0,
             source=session.get('username') or 'admin',
             previous_group=old_group
@@ -2021,10 +2399,10 @@ def user_quarantine(uid):
             action="MANUAL_QUARANTINE",
             target=uid,
             old_val=f"Group: {old_group}",
-            new_val=f"Group: quarantine (VLAN 99) | Blocked IPs: {blocked_ips_str} | Revoked SSO: {revoked_count}",
+            new_val=f"Group: quarantine (VLAN 99) | Revoked SSO: {revoked_count}",
             ip=request.remote_addr
         )
-        flash(f'Đã đưa người dùng {uid} vào diện cách ly (VLAN 99), thu hồi toàn bộ {revoked_count} phiên SSO và đã chặn IP: {blocked_ips_str}.', 'warning')
+        flash(f'Đã đưa người dùng {uid} vào diện cách ly (VLAN 99) và thu hồi toàn bộ {revoked_count} phiên SSO.', 'warning')
     except Exception as e:
         flash(f'Lỗi khi cách ly người dùng: {e}', 'danger')
     return redirect(url_for('users_list'))
@@ -2033,21 +2411,27 @@ def user_quarantine(uid):
 @login_required
 @admin_required
 def user_unlock(uid):
-    target_group = request.form.get('target_group', 'sinhvien')
+    target_group = request.form.get('target_group', 'sinhvien').strip()
+    if not validate_uid(uid):
+        flash('Tên đăng nhập (UID) không hợp lệ.', 'danger')
+        return redirect(url_for('users_list'))
+    if target_group not in UNLOCK_TARGET_GROUPS:
+        flash('Nhóm quyền khôi phục không hợp lệ.', 'danger')
+        return redirect(url_for('users_list'))
     try:
         ldap_client.unquarantine_user(uid, target_group)
         # 1. Xóa alert của tài khoản này khỏi recent_alerts
         detector_instance.recent_alerts = [a for a in detector_instance.recent_alerts if a.get('username') != uid]
         
-        # 2. Giải phóng toàn bộ địa chỉ IP bị chặn liên kết với tài khoản này
+        # 2. Dọn dẹp dự phòng nếu trước đó còn bản ghi khóa IP gắn với tài khoản này
         unblocked_ips = DBManager.unblock_user_ip(username=uid)
-        unblocked_ips_str = ", ".join(unblocked_ips) if unblocked_ips else "Không có"
+        unblocked_suffix = f" | Unblocked IPs: {', '.join(unblocked_ips)}" if unblocked_ips else ""
 
         # 3. Ghi nhận sự kiện giải phóng vào bảng quarantine_events (Append-only)
         DBManager.record_quarantine_event(
             username=uid,
             event_type='RELEASE',
-            reason=f'Mở khóa bởi quản trị viên và khôi phục về nhóm {target_group}. Giải phóng IP: {unblocked_ips_str}',
+            reason=f'Mở khóa bởi quản trị viên và khôi phục về nhóm {target_group}.' + (f' Giải phóng IP: {", ".join(unblocked_ips)}.' if unblocked_ips else ''),
             failed_count=0,
             source=session.get('username') or 'admin',
             previous_group='quarantine'
@@ -2059,10 +2443,13 @@ def user_unlock(uid):
             action="UNLOCK_USER",
             target=uid,
             old_val="Group: quarantine",
-            new_val=f"Group: {target_group} | Unblocked IPs: {unblocked_ips_str}",
+            new_val=f"Group: {target_group}{unblocked_suffix}",
             ip=request.remote_addr
         )
-        flash(f'Đã mở khóa tài khoản {uid}, khôi phục về nhóm {target_group} và giải phóng IP: {unblocked_ips_str}.', 'success')
+        if unblocked_ips:
+            flash(f'Đã mở khóa tài khoản {uid}, khôi phục về nhóm {target_group} và giải phóng IP: {", ".join(unblocked_ips)}.', 'success')
+        else:
+            flash(f'Đã mở khóa tài khoản {uid} và khôi phục về nhóm {target_group}.', 'success')
     except Exception as e:
         flash(f'Lỗi khi mở khóa: {e}', 'danger')
     return redirect(url_for('users_list'))
@@ -2161,6 +2548,9 @@ def sessions_view():
 def audit_view():
     audit_logs = DBManager.get_audit_logs(limit=150)
     audit_integrity = DBManager.verify_audit_chain()
+    if isinstance(audit_integrity, dict) and audit_integrity.get('message'):
+        audit_integrity = dict(audit_integrity)
+        audit_integrity['message'] = translate_ui_text(audit_integrity['message'], get_ui_lang())
     return render_template('audit.html', audit_logs=audit_logs, audit_integrity=audit_integrity)
 
 if __name__ == '__main__':

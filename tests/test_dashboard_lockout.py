@@ -26,35 +26,36 @@ def test_dashboard_lockout():
     cj = http.cookiejar.CookieJar()
     opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cj))
     csrf_tok = get_csrf_urllib(opener, 'http://127.0.0.1:5000/login')
+    expected_msg = 'tên đăng nhập hoặc mật khẩu không chính xác.'
     
     data1 = urllib.parse.urlencode({'csrf_token': csrf_tok, 'username': 'admin', 'password': 'WrongPassword1'}).encode()
     resp1 = opener.open(urllib.request.Request('http://127.0.0.1:5000/login', data=data1)).read().decode('utf-8')
-    assert 'còn 4 lần thử' in resp1.lower()
-    print("[*] Lần 1: Nhập sai mật khẩu -> Báo còn 4 lần thử thành công.")
+    assert expected_msg in resp1.lower() and 'lần thử' not in resp1.lower()
+    print("[*] Lần 1: Nhập sai mật khẩu -> Trả thông báo thống nhất (không lộ số lần thử còn lại).")
 
     # 3. Thử sai lần 2
     data2 = urllib.parse.urlencode({'csrf_token': csrf_tok, 'username': 'admin', 'password': 'WrongPassword2'}).encode()
     resp2 = opener.open(urllib.request.Request('http://127.0.0.1:5000/login', data=data2)).read().decode('utf-8')
-    assert 'còn 3 lần thử' in resp2.lower()
-    print("[*] Lần 2: Nhập sai mật khẩu -> Báo còn 3 lần thử thành công.")
+    assert expected_msg in resp2.lower() and 'lần thử' not in resp2.lower()
+    print("[*] Lần 2: Nhập sai mật khẩu -> Trả thông báo thống nhất.")
 
     # 4. Thử sai lần 3
     data3 = urllib.parse.urlencode({'csrf_token': csrf_tok, 'username': 'admin', 'password': 'WrongPassword3'}).encode()
     resp3 = opener.open(urllib.request.Request('http://127.0.0.1:5000/login', data=data3)).read().decode('utf-8')
-    assert 'còn 2 lần thử' in resp3.lower()
-    print("[*] Lần 3: Nhập sai mật khẩu -> Báo còn 2 lần thử thành công.")
+    assert expected_msg in resp3.lower() and 'lần thử' not in resp3.lower()
+    print("[*] Lần 3: Nhập sai mật khẩu -> Trả thông báo thống nhất.")
 
     # 5. Thử sai lần 4
     data4 = urllib.parse.urlencode({'csrf_token': csrf_tok, 'username': 'admin', 'password': 'WrongPassword4'}).encode()
     resp4 = opener.open(urllib.request.Request('http://127.0.0.1:5000/login', data=data4)).read().decode('utf-8')
-    assert 'còn 1 lần thử' in resp4.lower()
-    print("[*] Lần 4: Nhập sai mật khẩu -> Báo còn 1 lần thử thành công.")
+    assert expected_msg in resp4.lower() and 'lần thử' not in resp4.lower()
+    print("[*] Lần 4: Nhập sai mật khẩu -> Trả thông báo thống nhất.")
 
-    # 6. Thử sai lần 5 -> KÍCH HOẠT KHÓA KÉP (1 TIẾNG)
+    # 6. Thử sai lần 5 -> KÍCH HOẠT KHÓA KÉP (60 PHÚT)
     data5 = urllib.parse.urlencode({'csrf_token': csrf_tok, 'username': 'admin', 'password': 'WrongPassword5'}).encode()
     resp5 = opener.open(urllib.request.Request('http://127.0.0.1:5000/login', data=data5)).read().decode('utf-8')
-    assert 'bị khóa trong 1 tiếng' in resp5 or 'quá 5 lần' in resp5
-    print("[*] Lần 5: Nhập sai mật khẩu -> KÍCH HOẠT KHÓA KÉP TÀI KHOẢN VÀ CHẶN IP TRONG 1 TIẾNG THÀNH CÔNG!")
+    assert 'tạm thời bị khóa trong 60 phút' in resp5.lower() or 'nhập sai quá số lần cho phép' in resp5.lower()
+    print("[*] Lần 5: Nhập sai mật khẩu -> KÍCH HOẠT KHÓA KÉP TÀI KHOẢN VÀ CHẶN IP TRONG 60 PHÚT THÀNH CÔNG!")
 
     # 7. Kiểm tra trạng thái trong MariaDB
     conn = get_db_connection()

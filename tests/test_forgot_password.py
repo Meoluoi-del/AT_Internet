@@ -8,6 +8,9 @@ except:
 import urllib.request
 import urllib.parse
 import hashlib
+import re
+import secrets
+import pymysql
 import requests
 from radius_client import send_radius_auth
 from csrf_helper import extract_csrf_token, get_csrf_requests
@@ -15,6 +18,50 @@ from env_helper import get_base_url, get_radius_secret, get_verify_ca
 
 BASE_URL = get_base_url()
 VERIFY_CA = get_verify_ca()
+UNIFIED_RESET_MSG = "Nếu tài khoản tồn tại trong hệ thống, hướng dẫn khôi phục mật khẩu đã được gửi đến email đăng ký của bạn."
+
+
+def _get_db_connection():
+    return pymysql.connect(
+        host=os.environ.get("TEST_DB_HOST", "127.0.0.1"),
+        port=int(os.environ.get("DB_PORT", 3306)),
+        user=os.environ.get("DB_USER") or os.environ.get("MYSQL_USER", "radius"),
+        password=os.environ.get("DB_PASSWORD") or os.environ.get("MYSQL_PASSWORD", ""),
+        database=os.environ.get("DB_NAME") or os.environ.get("MYSQL_DATABASE", "radius"),
+        autocommit=True,
+    )
+
+
+def _issue_test_reset_token(username: str, email: str, expires_minutes: int = 15) -> str:
+    """Chèn token test (SHA-256 hash) trực tiếp vào DB để không phụ thuộc DEMO_MODE."""
+    raw_token = secrets.token_urlsafe(32)
+    token_hash = hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+    conn = _get_db_connection()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "UPDATE password_reset_tokens SET is_used = 1, used_at = NOW() "
+                "WHERE username = %s AND is_used = 0",
+                (username,),
+            )
+            cur.execute(
+                "INSERT INTO password_reset_tokens (username, email, token_hash, expires_at, ip_address) "
+                "VALUES (%s, %s, %s, DATE_ADD(NOW(), INTERVAL %s MINUTE), %s)",
+                (username, email, token_hash, expires_minutes, "127.0.0.1"),
+            )
+    finally:
+        conn.close()
+    return raw_token
+
+
+def _normalize_html_for_enum_check(html: str) -> str:
+    """Loại bỏ giá trị csrf_token động để so sánh hai phản hồi chống User Enumeration."""
+    return re.sub(
+        r'(<input[^>]*name=["\']csrf_token["\'][^>]*value=["\'])[^"\']+(["\'])',
+        r'\1__CSRF__\2',
+        html,
+        flags=re.IGNORECASE,
+    )
 
 def run_tests():
     print("=" * 72)
@@ -52,33 +99,40 @@ def run_tests():
         "identifier": "user_khong_he_ton_tai_xyz999"
     })
     assert resp_fake.status_code == 200
-    assert "hướng dẫn khôi phục mật khẩu đã được gửi" in resp_fake.text or "email" in resp_fake.text, \
-        "Phải phản hồi thông báo an toàn, không được tiết lộ sự tồn tại của tài khoản"
-    print("  -> PASSED: Chặn thành công hành vi dò quét danh tính (User Enumeration).")
+    assert UNIFIED_RESET_MSG in resp_fake.text, \
+        "Phải phản hồi thông báo thống nhất an toàn, không tiết lộ sự tồn tại của tài khoản"
+    assert "/reset-password?token=" not in resp_fake.text, \
+        "Không được lộ reset link cho tài khoản không tồn tại"
+    print("  -> PASSED: Phản hồi an toàn cho tài khoản không tồn tại.")
 
     # -------------------------------------------------------------------------
     # BƯỚC 4: Gửi yêu cầu khôi phục cho tài khoản thật 'sv_an'
     # -------------------------------------------------------------------------
     target_user = 'sv_an'
-    print(f"\n[BƯỚC 4] Gửi yêu cầu đặt lại mật khẩu cho tài khoản sinh viên '{target_user}'...")
+    target_email = f"{target_user}@ptit.edu.vn"
+    print(f"\n[BƯỚC 4] Gửi yêu cầu đặt lại mật khẩu cho tài khoản sinh viên '{target_user}' (DEMO_MODE=false)...")
     csrf_tok = get_csrf_requests(s, f"{BASE_URL}/forgot-password")
-    resp_req = s.post(f"{BASE_URL}/forgot-password", data={
-        "csrf_token": csrf_tok,
-        "identifier": target_user
-    })
+    resp_req = s.post(
+        f"{BASE_URL}/forgot-password",
+        data={"csrf_token": csrf_tok, "identifier": target_user},
+        headers={"X-Forwarded-Host": "evil.example.com"},
+    )
     assert resp_req.status_code == 200
-    assert "thành công" in resp_req.text or "Liên kết đặt lại mật khẩu" in resp_req.text, \
-        "Không thấy thông báo gửi thành công"
-    print(f"  -> PASSED: Hệ thống đã tạo token bảo mật và gửi hướng dẫn đến email của '{target_user}'.")
+    assert UNIFIED_RESET_MSG in resp_req.text, \
+        "Phải hiển thị đúng thông báo thống nhất như trường hợp tài khoản không tồn tại"
+    assert "/reset-password?token=" not in resp_req.text, \
+        "LỖ HỔNG: demo_reset_link vẫn bị lộ trên UI khi DEMO_MODE=false!"
+    assert target_email not in resp_req.text, \
+        "LỖ HỔNG: Email thật của người dùng bị lộ trên phản hồi /forgot-password (User Enumeration)!"
+    assert "evil.example.com" not in resp_req.text, \
+        "LỖ HỔNG: Phản hồi phản chiếu X-Forwarded-Host!"
+    assert _normalize_html_for_enum_check(resp_fake.text) == _normalize_html_for_enum_check(resp_req.text), \
+        "LỖ HỔNG: Giao diện phản hồi khác nhau giữa tài khoản tồn tại và không tồn tại (User Enumeration)!"
+    print(f"  -> PASSED: Không lộ demo_reset_link, không lộ email, phản hồi giống hệt nhánh tài khoản không tồn tại.")
 
-    # Trích xuất liên kết demo hoặc token từ response
-    assert "/reset-password?token=" in resp_req.text or "token=" in resp_req.text, \
-        "Không tìm thấy liên kết khôi phục trong phản hồi"
-    
-    # Lấy token từ liên kết
-    reset_link_part = resp_req.text.split('/reset-password?token=')[1]
-    raw_token = reset_link_part.split('"')[0].split("'")[0].split('&')[0]
-    print(f"  -> Trích xuất One-Time Token an toàn: {raw_token[:12]}... (32 bytes urlsafe)")
+    # Tạo token trực tiếp vào DB (SHA-256 hash) để kiểm thử luồng /reset-password độc lập với DEMO_MODE
+    raw_token = _issue_test_reset_token(target_user, target_email)
+    print(f"  -> Đã khởi tạo One-Time Token test qua DB fixture: {raw_token[:12]}... (32 bytes urlsafe)")
 
     # -------------------------------------------------------------------------
     # BƯỚC 5: Thử nghiệm với Token giả mạo hoặc không hợp lệ
@@ -179,10 +233,8 @@ def run_tests():
     # BƯỚC 11: Khôi phục mật khẩu gốc để đảm bảo tương thích 100% với các test cũ
     # -------------------------------------------------------------------------
     print("\n[BƯỚC 11] Dọn dẹp: Khôi phục lại mật khẩu mặc định (P@ssword123!) cho các kịch bản demo...")
-    # Yêu cầu token mới để đổi lại
-    csrf_clean = get_csrf_requests(s, f"{BASE_URL}/forgot-password")
-    resp_clean = s.post(f"{BASE_URL}/forgot-password", data={"csrf_token": csrf_clean, "identifier": target_user})
-    token_clean = resp_clean.text.split('/reset-password?token=')[1].split('"')[0].split("'")[0].split('&')[0]
+    # Yêu cầu token mới qua DB fixture để đổi lại (không phụ thuộc DEMO_MODE)
+    token_clean = _issue_test_reset_token(target_user, target_email)
     csrf_clean_rp = get_csrf_requests(s, f"{BASE_URL}/reset-password?token={token_clean}")
     s.post(f"{BASE_URL}/reset-password?token={token_clean}", data={
         "csrf_token": csrf_clean_rp,

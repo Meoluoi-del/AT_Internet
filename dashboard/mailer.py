@@ -8,6 +8,12 @@ from config import Config
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s [%(levelname)s] %(message)s')
 
+
+def is_smtp_configured() -> bool:
+    """Kiểm tra SMTP đã được bật và có đủ thông tin đăng nhập để gửi email thật hay chưa."""
+    return bool(Config.SMTP_ENABLED and Config.SMTP_USER and Config.SMTP_PASSWORD)
+
+
 def send_password_reset_email(to_email: str, username: str, reset_link: str, expires_minutes: int = 15) -> tuple:
     """
     Gửi email đặt lại mật khẩu thực tế qua SMTP (Google Gmail, Microsoft 365, hoặc Mail Server nội bộ).

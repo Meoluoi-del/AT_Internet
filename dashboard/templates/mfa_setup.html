@@ -30,9 +30,22 @@
         </div>
         <div class="card-body">
             <p class="muted small" style="margin-bottom:12px;">
+                {% if is_enabled %}
+                Vì lý do bảo mật, khóa bí mật TOTP và mã QR đã được <strong>ẩn hoàn toàn</strong> và mã hóa trong cơ sở dữ liệu sau khi kích hoạt.
+                {% else %}
                 Sử dụng ứng dụng <strong>Google Authenticator</strong>, <strong>Microsoft Authenticator</strong> hoặc <strong>Authy</strong> trên điện thoại thông minh để quét mã QR bên dưới:
+                {% endif %}
             </p>
 
+            {% if is_enabled %}
+            <div class="alert alert-ok">
+                <svg class="icon" aria-hidden="true"><use href="#i-shield-check"/></svg>
+                <div class="alert-body">
+                    <p class="alert-title">Khóa bí mật đang được bảo vệ</p>
+                    <p class="alert-sub">Để chuyển sang thiết bị Authenticator mới, hãy xác thực mã OTP 6 số ở cột bên cạnh để tắt MFA, sau đó thiết lập lại với khóa mới.</p>
+                </div>
+            </div>
+            {% else %}
             <div class="qr-box">
                 <div id="qrcode"></div>
             </div>
@@ -47,6 +60,7 @@
                     </button>
                 </div>
             </div>
+            {% endif %}
 
             <div class="row" style="margin-top:12px;padding-top:10px;border-top:1px solid var(--border);">
                 <svg class="icon icon-sm muted" aria-hidden="true"><use href="#i-clock"/></svg>
@@ -73,9 +87,16 @@
                 </div>
             </div>
 
-            <form method="POST" action="{{ url_for('mfa_setup') }}" onsubmit="return confirm('Bạn có chắc chắn muốn tắt xác thực 2 lớp? Tài khoản sẽ giảm mức độ an toàn.');">
+            <form method="POST" action="{{ url_for('mfa_setup') }}" class="stack-sm"
+                data-confirm="Bạn có chắc chắn muốn tắt xác thực 2 lớp? Khóa bí mật hiện tại sẽ bị hủy và tài khoản sẽ giảm mức độ an toàn.">
                 <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
                 <input type="hidden" name="action" value="disable">
+
+                <div class="field">
+                    <label class="label" for="mfaDisableCode">Nhập mã OTP 6 chữ số để xác nhận tắt MFA</label>
+                    <input type="text" id="mfaDisableCode" name="code" required maxlength="6" pattern="[0-9]{6}" inputmode="numeric" autocomplete="one-time-code" placeholder="123456" class="input code-input mono">
+                </div>
+
                 <button type="submit" class="btn btn-danger btn-block">
                     <svg class="icon" aria-hidden="true"><use href="#i-unlock"/></svg>
                     <span>Tắt Xác thực Đa nhân tố (MFA)</span>
@@ -90,11 +111,10 @@
             <form method="POST" action="{{ url_for('mfa_setup') }}" class="stack-sm">
                 <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
                 <input type="hidden" name="action" value="enable">
-                <input type="hidden" name="secret_key" value="{{ secret_key }}">
 
                 <div class="field">
                     <label class="label" for="mfaSetupCode">Mã xác thực 6 chữ số (OTP Code)</label>
-                    <input type="text" id="mfaSetupCode" name="code" required maxlength="6" pattern="[0-9]{6}" placeholder="123456" autofocus class="input code-input mono">
+                    <input type="text" id="mfaSetupCode" name="code" required maxlength="6" pattern="[0-9]{6}" inputmode="numeric" autocomplete="one-time-code" placeholder="123456" autofocus class="input code-input mono">
                 </div>
 
                 <button type="submit" class="btn btn-accent btn-block btn-lg">
@@ -111,15 +131,16 @@
     <svg class="icon" aria-hidden="true"><use href="#i-info"/></svg>
     <div class="alert-body">
         <p class="alert-title">Lưu ý bảo mật:</p>
-        <p class="alert-sub">Khóa bí mật này được mã hóa bảo vệ trong CSDL. Nếu bạn đổi thiết bị điện thoại, hãy lưu lại chuỗi Base32 để khôi phục.</p>
+        <p class="alert-sub">Khóa bí mật này được mã hóa Fernet (<code class="mono">enc:v1:</code>) trong CSDL và bị ẩn ngay sau khi kích hoạt. Nếu đổi điện thoại, hãy tắt MFA bằng mã OTP hiện hành rồi thiết lập khóa mới.</p>
     </div>
 </div>
 
+{% if not is_enabled and totp_uri %}
 <!-- QR CODE GENERATOR (qrcodejs - hosted locally for strict CSP) -->
 <script src="{{ url_for('static', filename='js/qrcode.min.js') }}"></script>
 <script>
 document.addEventListener("DOMContentLoaded", function() {
-    var totpUri = "{{ totp_uri }}";
+    var totpUri = {{ totp_uri|tojson }};
     new QRCode(document.getElementById("qrcode"), {
         text: totpUri,
         width: 152,
@@ -130,4 +151,5 @@ document.addEventListener("DOMContentLoaded", function() {
     });
 });
 </script>
+{% endif %}
 {% endblock %}

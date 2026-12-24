@@ -1,16 +1,19 @@
 <!DOCTYPE html>
-<html lang="vi">
+<html lang="{{ current_lang or 'vi' }}">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <meta name="color-scheme" content="light">
     <meta name="csrf-token" content="{{ csrf_token() }}">
     <title>{% block title %}Ứng dụng Đối tác{% endblock %} - Học viện Công nghệ Bưu chính Viễn thông</title>
-    <link rel="stylesheet" href="{{ url_for('static', filename='css/app.css', v='3') }}">
-    <script src="{{ url_for('static', filename='js/ui.js', v='2') }}" defer></script>
+    <script src="{{ url_for('static', filename='js/i18n.js', v='1') }}"></script>
+    <script src="{{ url_for('static', filename='js/theme.js', v='2') }}"></script>
+    <link rel="stylesheet" href="{{ url_for('static', filename='css/app.css', v='5') }}">
+    <script src="{{ url_for('static', filename='js/ui.js', v='5') }}" defer></script>
 </head>
 <body class="app-body">
 {% include '_icons.html' %}
+{% from '_icons.html' import theme_toggle, lang_toggle %}
 
 <header class="app-topbar">
     <div class="app-topbar-inner">
@@ -26,6 +29,8 @@
         </div>
 
         <div class="row" style="gap:6px;">
+            {{ lang_toggle() }}
+            {{ theme_toggle() }}
             <div class="app-user">
                 <span class="avatar">
                     <svg class="icon icon-sm" aria-hidden="true"><use href="#i-user"/></svg>
@@ -42,7 +47,7 @@
             </a>
 
             <form method="POST" action="{{ url_for('sso_single_logout') }}" style="display:inline-flex;margin:0;"
-                onsubmit="return confirm('Bạn có chắc chắn muốn Đăng xuất tập trung (Single Logout)? Thao tác này sẽ tự động hủy phiên làm việc trên TOÀN BỘ các website trong hệ thống!');">
+                data-confirm="Bạn có chắc chắn muốn Đăng xuất tập trung (Single Logout)? Thao tác này sẽ tự động hủy phiên làm việc trên TOÀN BỘ các website trong hệ thống!">
                 <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
                 <button type="submit" class="btn btn-sm btn-danger">
                     <svg class="icon icon-sm" aria-hidden="true"><use href="#i-power"/></svg>

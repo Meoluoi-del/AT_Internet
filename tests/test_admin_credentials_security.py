@@ -147,7 +147,8 @@ def main():
     # ------------------------------------------------------------------
     s_adm = requests.Session()
     r_bad = login_with_csrf(s_adm, ADMIN_USER, "WrongPassword!9999")
-    assert r_bad.status_code == 200 and "Sai tên đăng nhập" in r_bad.text
+    assert r_bad.status_code == 200 and "Tên đăng nhập hoặc mật khẩu không chính xác." in r_bad.text
+    assert "lần thử" not in r_bad.text.lower()
     r_ok = login_with_csrf(s_adm, ADMIN_USER, ADMIN_PASS)
     assert r_ok.status_code == 302, f"Admin login thất bại: {r_ok.status_code}"
     csrf_adm = get_csrf_requests(s_adm, f"{BASE_URL}/")

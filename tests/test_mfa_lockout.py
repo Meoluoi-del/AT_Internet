@@ -24,8 +24,13 @@ def test_mfa_security():
     conn = get_db_connection()
     with conn.cursor() as cur:
         cur.execute("UPDATE user_mfa SET failed_otp_attempts = 0, otp_locked_until = NULL, last_verified_step = NULL WHERE username = 'admin'")
+        cur.execute("SELECT secret_key FROM user_mfa WHERE username = 'admin'")
+        raw_db_secret = cur.fetchone()['secret_key']
     conn.close()
-    print("[1] Đã khởi tạo trạng thái sạch cho tài khoản 'admin' với MFA kích hoạt.")
+    assert raw_db_secret.startswith('enc:v1:') and secret not in raw_db_secret, \
+        "LỖ HỔNG: secret_key trong DB chưa được mã hóa enc:v1:!"
+    assert DBManager.get_user_mfa('admin')['secret_key'] == secret, "Giải mã secret_key không khớp!"
+    print("[1] Đã khởi tạo trạng thái sạch cho tài khoản 'admin' (secret_key đã mã hóa enc:v1: trong DB).")
 
     # 2. Đăng nhập Bước 1: user + pass
     cj1 = http.cookiejar.CookieJar()

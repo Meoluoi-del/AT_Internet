@@ -103,6 +103,15 @@ class Config:
     # OpenID Connect Public Issuer (đồng bộ claim `iss` khi RP gọi back-channel qua mạng nội bộ Docker)
     OIDC_ISSUER = (os.environ.get('OIDC_ISSUER') or '').strip().rstrip('/')
 
+    # Public Base URL cố định để sinh liên kết đặt lại mật khẩu (chống Host Header / X-Forwarded-Host Poisoning)
+    PUBLIC_BASE_URL = (os.environ.get('PUBLIC_BASE_URL') or OIDC_ISSUER or '').strip().rstrip('/')
+
+    # Chế độ Demo Lab (MẶC ĐỊNH TẮT để tránh lộ demo_reset_link và chiếm tài khoản trên môi trường thật)
+    DEMO_MODE = os.environ.get('DEMO_MODE', 'false').strip().lower() in ('true', '1', 'yes', 'on')
+
+    # Khóa mã hóa Fernet cho user_mfa.secret_key (nếu để trống sẽ dẫn xuất qua HKDF từ SECRET_KEY)
+    MFA_ENCRYPTION_KEY = (os.environ.get('MFA_ENCRYPTION_KEY') or '').strip()
+
     # SMTP Configuration (Gửi Email xác thực thực tế về Gmail / Mail Server)
     SMTP_ENABLED = os.environ.get('SMTP_ENABLED', 'false').lower() in ('true', '1', 'yes')
     SMTP_SERVER = os.environ.get('SMTP_SERVER', 'smtp.gmail.com')

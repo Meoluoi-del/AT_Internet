@@ -1,15 +1,19 @@
 <!DOCTYPE html>
-<html lang="vi">
+<html lang="{{ current_lang or 'vi' }}">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <meta name="color-scheme" content="light">
     <title>Đăng ký tài khoản mới - NAC Central Authentication Portal</title>
-    <link rel="stylesheet" href="{{ url_for('static', filename='css/app.css', v='3') }}">
-    <script src="{{ url_for('static', filename='js/ui.js', v='2') }}" defer></script>
+    <script src="{{ url_for('static', filename='js/i18n.js', v='1') }}"></script>
+    <script src="{{ url_for('static', filename='js/theme.js', v='2') }}"></script>
+    <link rel="stylesheet" href="{{ url_for('static', filename='css/app.css', v='5') }}">
+    <script src="{{ url_for('static', filename='js/ui.js', v='5') }}" defer></script>
 </head>
 <body>
 {% include '_icons.html' %}
+{% from '_icons.html' import theme_toggle, lang_toggle %}
+<div class="theme-toggle-float">{{ lang_toggle() }}{{ theme_toggle() }}</div>
 <main class="auth-page">
     <div class="auth-card wide">
         <div class="auth-brand">
@@ -50,7 +54,8 @@
                 <label class="label" for="regCn">Họ và tên đầy đủ <span class="req">*</span></label>
                 <div class="input-wrap">
                     <svg class="input-icon icon" aria-hidden="true"><use href="#i-id-card"/></svg>
-                    <input type="text" id="regCn" name="cn" value="{{ cn or '' }}" required class="input has-icon" placeholder="Nguyễn Văn An">
+                    <input type="text" id="regCn" name="cn" value="{{ cn or '' }}" required minlength="2" maxlength="64" pattern="[^<>]+"
+                        title="Họ tên 2 - 64 ký tự, không chứa ký tự &lt; hoặc &gt;" class="input has-icon" placeholder="Nguyễn Văn An">
                 </div>
             </div>
 

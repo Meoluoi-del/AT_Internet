@@ -239,9 +239,8 @@
                         {% if current_role == 'admin' %}
                         <div class="table-actions">
                             {% if u.group == 'quarantine' %}
-                            <button type="button"
+                            <button type="button" data-unlock-user
                                 data-uid="{{ u.uid }}" data-cn="{{ u.cn }}" data-group="{{ u.group }}"
-                                onclick="openUnlockModal(this.dataset.uid, this.dataset.cn, this.dataset.group)"
                                 title="Mở khóa tài khoản và khôi phục quyền truy cập"
                                 class="btn btn-outline-ok btn-sm">
                                 <svg class="icon icon-sm" aria-hidden="true"><use href="#i-key"/></svg>
@@ -249,7 +248,7 @@
                             </button>
                             {% else %}
                             <form method="POST" action="{{ url_for('user_quarantine', uid=u.uid) }}" class="inline-form"
-                                onsubmit="return confirm('CẢNH BÁO AN TOÀN:\nBạn có chắc chắn muốn CÁCH LY tài khoản \'{{ u.uid }}\'?\nThiết bị sẽ bị chuyển ngay sang VLAN 99 (Quarantine).')">
+                                data-confirm="CẢNH BÁO AN TOÀN:&#10;Bạn có chắc chắn muốn CÁCH LY tài khoản '{{ u.uid }}'?&#10;Thiết bị sẽ bị chuyển ngay sang VLAN 99 (Quarantine).">
                                 <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
                                 <button type="submit" title="Chuyển vào diện cách ly (VLAN 99)" class="btn btn-outline-danger btn-sm">
                                     <svg class="icon icon-sm" aria-hidden="true"><use href="#i-ban"/></svg>
@@ -258,7 +257,7 @@
                             </form>
                             {% endif %}
 
-                            <form method="POST" action="{{ url_for('user_delete', uid=u.uid) }}" class="inline-form" onsubmit="return confirm('Bạn có chắc chắn muốn xóa tài khoản {{ u.uid }} khỏi LDAP?')">
+                            <form method="POST" action="{{ url_for('user_delete', uid=u.uid) }}" class="inline-form" data-confirm="Bạn có chắc chắn muốn xóa tài khoản {{ u.uid }} khỏi LDAP?">
                                 <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
                                 <button type="submit" title="Xóa tài khoản vĩnh viễn" aria-label="Xóa tài khoản {{ u.uid }}" class="btn btn-outline-danger btn-sm btn-icon">
                                     <svg class="icon icon-sm" aria-hidden="true"><use href="#i-trash"/></svg>
@@ -357,17 +356,20 @@
 
             <div class="field">
                 <label class="label" for="addUid">Username (UID) <span class="req">*</span></label>
-                <input type="text" id="addUid" name="uid" required placeholder="sv_tuan" class="input mono">
+                <input type="text" id="addUid" name="uid" required minlength="3" maxlength="30" pattern="[a-z0-9_]{3,30}"
+                    title="Chỉ chấp nhận chữ cái thường, số và dấu gạch dưới (3 - 30 ký tự)" placeholder="sv_tuan" class="input mono">
             </div>
 
             <div class="form-grid two">
                 <div class="field">
                     <label class="label" for="addCn">Họ và Tên <span class="req">*</span></label>
-                    <input type="text" id="addCn" name="cn" required placeholder="Nguyễn Văn Tuấn" class="input">
+                    <input type="text" id="addCn" name="cn" required minlength="2" maxlength="64" pattern="[^<>]+"
+                        title="Họ tên 2 - 64 ký tự, không chứa ký tự &lt; hoặc &gt;" placeholder="Nguyễn Văn Tuấn" class="input">
                 </div>
                 <div class="field">
                     <label class="label" for="addSn">Họ (SN)</label>
-                    <input type="text" id="addSn" name="sn" placeholder="Nguyễn" class="input">
+                    <input type="text" id="addSn" name="sn" maxlength="64" pattern="[^<>]+"
+                        title="Tối đa 64 ký tự, không chứa ký tự &lt; hoặc &gt;" placeholder="Nguyễn" class="input">
                 </div>
             </div>
 
@@ -417,7 +419,7 @@
 <!-- JAVASCRIPT: TÌM KIẾM TỨC THÌ, SẮP XẾP & PHÍM TẮT -->
 <script>
 (function() {
-    let currentShortcut = "{{ initial_filter or 'all' }}";
+    let currentShortcut = {{ (initial_filter if initial_filter in ['all', 'active', 'quarantine'] else 'all')|tojson }};
     let currentGroup = "all";
     let currentSort = "quarantine-first";
     let tableSortCol = null;
@@ -540,6 +542,31 @@
         return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     }
 
+    // Highlight an toàn chống DOM XSS: chỉ dùng textContent / createTextNode / createElement,
+    // tuyệt đối KHÔNG dùng innerHTML với dữ liệu người dùng (rawUid / rawCn).
+    function renderHighlightedText(el, rawText, term) {
+        if (!el) return;
+        const text = (rawText === null || rawText === undefined) ? '' : String(rawText);
+        el.textContent = '';
+        if (!term) {
+            el.appendChild(document.createTextNode(text));
+            return;
+        }
+        const regex = new RegExp('(' + escapeRegex(term) + ')', 'gi');
+        // split với nhóm bắt: phần tử ở chỉ số lẻ chính là đoạn khớp từ khóa
+        text.split(regex).forEach(function(part, idx) {
+            if (!part) return;
+            if (idx % 2 === 1) {
+                const mark = document.createElement('mark');
+                mark.className = 'mark';
+                mark.textContent = part;
+                el.appendChild(mark);
+            } else {
+                el.appendChild(document.createTextNode(part));
+            }
+        });
+    }
+
     function applyFilters() {
         const rows = getRows();
         const term = (searchInput ? searchInput.value : '').trim().toLowerCase();
@@ -586,26 +613,20 @@
 
                 const uidSpan = row.querySelector('.user-uid-cell');
                 if (uidSpan) {
-                    if (!row.dataset.rawUid) row.dataset.rawUid = uidSpan.textContent.trim();
+                    // Giữ thẻ <strong> gốc, chỉ thay nội dung văn bản bên trong
+                    const uidTarget = uidSpan.querySelector('strong') || uidSpan;
+                    if (!row.dataset.rawUid) row.dataset.rawUid = uidTarget.textContent.trim();
                     const rawUid = row.dataset.rawUid;
-                    if (term && rawUid.toLowerCase().includes(term)) {
-                        const regex = new RegExp(`(${escapeRegex(term)})`, 'gi');
-                        uidSpan.innerHTML = rawUid.replace(regex, '<mark class="mark">$1</mark>');
-                    } else {
-                        uidSpan.textContent = rawUid;
-                    }
+                    const uidTerm = (term && rawUid.toLowerCase().includes(term)) ? term : '';
+                    renderHighlightedText(uidTarget, rawUid, uidTerm);
                 }
 
                 const cnSpan = row.querySelector('.user-cn-cell');
                 if (cnSpan) {
                     if (!row.dataset.rawCn) row.dataset.rawCn = cnSpan.textContent.trim();
                     const rawCn = row.dataset.rawCn;
-                    if (term && rawCn.toLowerCase().includes(term)) {
-                        const regex = new RegExp(`(${escapeRegex(term)})`, 'gi');
-                        cnSpan.innerHTML = rawCn.replace(regex, '<mark class="mark">$1</mark>');
-                    } else {
-                        cnSpan.textContent = rawCn;
-                    }
+                    const cnTerm = (term && rawCn.toLowerCase().includes(term)) ? term : '';
+                    renderHighlightedText(cnSpan, rawCn, cnTerm);
                 }
             } else {
                 row.classList.add('hidden');

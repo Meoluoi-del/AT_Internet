@@ -50,7 +50,13 @@
 
             {% if current_role == 'admin' %}
             <div class="row" style="justify-content:flex-end;margin-top:12px;padding-top:10px;border-top:1px solid var(--border);">
-                <button type="button" onclick="openEditModal('{{ p.group_name }}', '{{ p.vlan_id }}', '{{ p.vlan_name }}', '{{ p.session_timeout }}', '{{ p.idle_timeout }}')" class="btn btn-sm">
+                <button type="button" data-policy-edit
+                    data-group="{{ p.group_name }}"
+                    data-vlan-id="{{ p.vlan_id }}"
+                    data-vlan-name="{{ p.vlan_name }}"
+                    data-session-timeout="{{ p.session_timeout }}"
+                    data-idle-timeout="{{ p.idle_timeout }}"
+                    class="btn btn-sm">
                     <svg class="icon icon-sm" aria-hidden="true"><use href="#i-pen"/></svg>
                     <span>Hiệu chỉnh VLAN</span>
                 </button>
@@ -112,17 +118,5 @@
         </form>
     </div>
 </div>
-
-<script>
-function openEditModal(group, vlan, name, sess, idle) {
-    document.getElementById('edit_group_name').value = group;
-    document.getElementById('display_group_name').value = group;
-    document.getElementById('edit_vlan_id').value = vlan;
-    document.getElementById('edit_vlan_name').value = name;
-    document.getElementById('edit_session_timeout').value = sess;
-    document.getElementById('edit_idle_timeout').value = idle;
-    document.getElementById('modalEditPolicy').classList.remove('hidden');
-}
-</script>
 {% endif %}
 {% endblock %}

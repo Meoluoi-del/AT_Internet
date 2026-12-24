@@ -66,7 +66,7 @@
         <span class="status status-ok mono">IdP Token Active (RS256)</span>
         <div class="row wrap" style="gap:8px;justify-content:flex-end;">
             <form method="POST" action="{{ url_for('sso_single_logout') }}" style="display:inline-flex;margin:0;"
-                onsubmit="return confirm('Bạn có chắc chắn muốn Đăng xuất tập trung (Single Logout)? Toàn bộ phiên trên TẤT CẢ các website sẽ tự động hết hạn!');">
+                data-confirm="Bạn có chắc chắn muốn Đăng xuất tập trung (Single Logout)? Toàn bộ phiên trên TẤT CẢ các website sẽ tự động hết hạn!">
                 <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
                 <button type="submit" class="btn btn-danger btn-sm">
                     <svg class="icon icon-sm" aria-hidden="true"><use href="#i-power"/></svg>
@@ -74,7 +74,7 @@
                 </button>
             </form>
             <form method="POST" action="{{ url_for('sso_logout_all') }}" style="display:inline-flex;margin:0;"
-                onsubmit="return confirm('Bạn có chắc chắn muốn đăng xuất khỏi TẤT CẢ các thiết bị và trình duyệt khác đang đăng nhập tài khoản này?');">
+                data-confirm="Bạn có chắc chắn muốn đăng xuất khỏi TẤT CẢ các thiết bị và trình duyệt khác đang đăng nhập tài khoản này?">
                 <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
                 <button type="submit" class="btn btn-sm"
                     title="Thu hồi toàn bộ phiên đăng nhập của tài khoản trên mọi thiết bị">

@@ -1,16 +1,19 @@
 <!DOCTYPE html>
-<html lang="vi">
+<html lang="{{ current_lang or 'vi' }}">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <meta name="color-scheme" content="light">
     <meta name="csrf-token" content="{{ csrf_token() }}">
     <title>{% block title %}NAC Management Center{% endblock %} - PTITHCM Network Security</title>
-    <link rel="stylesheet" href="{{ url_for('static', filename='css/app.css', v='3') }}">
-    <script src="{{ url_for('static', filename='js/ui.js', v='2') }}" defer></script>
+    <script src="{{ url_for('static', filename='js/i18n.js', v='1') }}"></script>
+    <script src="{{ url_for('static', filename='js/theme.js', v='2') }}"></script>
+    <link rel="stylesheet" href="{{ url_for('static', filename='css/app.css', v='5') }}">
+    <script src="{{ url_for('static', filename='js/ui.js', v='5') }}" defer></script>
 </head>
 <body>
 {% include '_icons.html' %}
+{% from '_icons.html' import theme_toggle, lang_toggle %}
 
 <div class="shell">
     <div class="sidebar-backdrop" data-nav-close aria-hidden="true"></div>
@@ -175,6 +178,8 @@
                 </span>
                 {% endif %}
                 <span class="topbar-meta">FreeRADIUS 3.0 &bull; OpenLDAP</span>
+                {{ lang_toggle() }}
+                {{ theme_toggle() }}
             </div>
         </header>
 
@@ -237,6 +242,59 @@
         const p = document.createElement('p');
         p.textContent = str;
         return p.innerHTML;
+    }
+
+    function makeIcon(iconId) {
+        const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+        svg.setAttribute('class', 'icon icon-sm');
+        svg.setAttribute('aria-hidden', 'true');
+        const use = document.createElementNS('http://www.w3.org/2000/svg', 'use');
+        use.setAttribute('href', iconId);
+        svg.appendChild(use);
+        return svg;
+    }
+
+    // Dựng lại ô thao tác bằng DOM API + data-* (không innerHTML, không onclick/onsubmit inline)
+    function buildQuarantinedActions(uid, cn, group, csrfToken) {
+        const wrap = document.createElement('div');
+        wrap.className = 'table-actions';
+
+        const unlockBtn = document.createElement('button');
+        unlockBtn.type = 'button';
+        unlockBtn.className = 'btn btn-outline-ok btn-sm';
+        unlockBtn.title = 'Mở khóa tài khoản và khôi phục quyền truy cập';
+        unlockBtn.setAttribute('data-unlock-user', '');
+        unlockBtn.setAttribute('data-uid', uid);
+        unlockBtn.setAttribute('data-cn', cn);
+        unlockBtn.setAttribute('data-group', group);
+        unlockBtn.appendChild(makeIcon('#i-key'));
+        const unlockLabel = document.createElement('span');
+        unlockLabel.textContent = 'Mở khóa';
+        unlockBtn.appendChild(unlockLabel);
+
+        const delForm = document.createElement('form');
+        delForm.method = 'POST';
+        delForm.action = '/users/delete/' + encodeURIComponent(uid);
+        delForm.className = 'inline-form';
+        delForm.setAttribute('data-confirm', 'Bạn có chắc chắn muốn xóa tài khoản ' + uid + ' khỏi LDAP?');
+
+        const csrfInput = document.createElement('input');
+        csrfInput.type = 'hidden';
+        csrfInput.name = 'csrf_token';
+        csrfInput.value = csrfToken;
+
+        const delBtn = document.createElement('button');
+        delBtn.type = 'submit';
+        delBtn.className = 'btn btn-outline-danger btn-sm btn-icon';
+        delBtn.title = 'Xóa tài khoản vĩnh viễn';
+        delBtn.setAttribute('aria-label', 'Xóa tài khoản ' + uid);
+        delBtn.appendChild(makeIcon('#i-trash'));
+
+        delForm.appendChild(csrfInput);
+        delForm.appendChild(delBtn);
+        wrap.appendChild(unlockBtn);
+        wrap.appendChild(delForm);
+        return wrap;
     }
 
     async function fetchLiveStatus() {
@@ -325,7 +383,8 @@
             // 3. Trạng thái từng dòng user (giữ nguyên thứ tự cột của bảng users)
             if (data.users && Array.isArray(data.users)) {
                 data.users.forEach(u => {
-                    const row = document.querySelector(`tr[data-uid="${u.uid.toLowerCase()}"]`);
+                    const uidKey = String(u.uid || '').toLowerCase();
+                    const row = Array.from(document.querySelectorAll('tr.user-row')).find(r => r.dataset.uid === uidKey);
                     if (row) {
                         const oldStatus = row.dataset.status;
                         const newStatus = (u.group === 'quarantine' || u.status === 'quarantined') ? 'quarantined' : 'active';
@@ -352,28 +411,17 @@
                             } else if (actionCell) {
                                 const csrfMeta = document.querySelector('meta[name="csrf-token"]');
                                 const csrfToken = csrfMeta ? csrfMeta.getAttribute('content') || '' : '';
-                                actionCell.innerHTML = `
-                                <button type="button"
-                                    data-uid="${escapeHtml(u.uid)}" data-cn="${escapeHtml(row.dataset.rawCn || u.uid)}" data-group="${escapeHtml(u.group)}"
-                                    onclick="openUnlockModal(this.dataset.uid, this.dataset.cn, this.dataset.group)"
-                                    title="Mở khóa tài khoản và khôi phục quyền truy cập"
-                                    class="btn btn-outline-ok btn-sm">
-                                    <svg class="icon icon-sm" aria-hidden="true"><use href="#i-key"/></svg>
-                                    <span>Mở khóa</span>
-                                </button>
-                                <form method="POST" action="/users/delete/${encodeURIComponent(u.uid)}" class="inline-block" onsubmit='return confirm("Bạn có chắc chắn muốn xóa tài khoản " + ${JSON.stringify(u.uid)} + " khỏi LDAP?")'>
-                                    <input type="hidden" name="csrf_token" value="${escapeHtml(csrfToken)}">
-                                    <button type="submit" title="Xóa tài khoản vĩnh viễn" aria-label="Xóa tài khoản ${escapeHtml(u.uid)}" class="btn btn-outline-danger btn-sm btn-icon">
-                                        <svg class="icon icon-sm" aria-hidden="true"><use href="#i-trash"/></svg>
-                                    </button>
-                                </form>`;
+                                const cnCell = row.querySelector('.user-cn-cell');
+                                const rowCn = row.dataset.rawCn || (cnCell ? cnCell.textContent.trim() : '') || String(u.uid);
+                                actionCell.textContent = '';
+                                actionCell.appendChild(buildQuarantinedActions(String(u.uid), rowCn, String(u.group || ''), csrfToken));
                             }
                         } else {
                             const ongoingAttack = (data.attacks || []).find(a => a.username.toLowerCase() === u.uid.toLowerCase() && !a.is_quarantined);
                             const statusCell = row.children[5];
                             if (ongoingAttack && newStatus !== 'quarantined') {
                                 if (statusCell) {
-                                    statusCell.innerHTML = `<span class="status status-warn">Đang bị tấn công (${ongoingAttack.failed_count}/6 lần)</span>`;
+                                    statusCell.innerHTML = `<span class="status status-warn">Đang bị tấn công (${Number(ongoingAttack.failed_count) || 0}/6 lần)</span>`;
                                 }
                             } else if (newStatus === 'active') {
                                 if (statusCell && (statusCell.textContent.includes('Đang bị tấn công') || statusCell.textContent.includes('Bị cách ly'))) {

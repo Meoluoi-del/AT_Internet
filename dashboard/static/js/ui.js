@@ -4,6 +4,13 @@
    2. Điều khiển Modal chuẩn truy cập (Escape, click nền, focus trap, trả focus)
    3. Navigation drawer di động (data-nav-toggle / data-nav-close)
    4. Sao chép clipboard + toast thông báo (data-copy-target)
+   5. Xác nhận trước khi submit form (data-confirm) — thay cho onsubmit="return confirm(...)"
+   6. Mở modal hiệu chỉnh chính sách VLAN (data-policy-edit) — thay cho onclick="openEditModal(...)"
+   7. Mở modal mở khóa tài khoản (data-unlock-user)
+   8. Công tắc chuyển chế độ Sáng / Tối (data-theme-toggle)
+   9. Công tắc chuyển ngôn ngữ Tiếng Việt / English (data-lang-toggle)
+   Dữ liệu người dùng chỉ được đọc qua dataset/getAttribute và gán qua .value/.textContent
+   (không nối chuỗi vào thuộc tính sự kiện inline) để chống XSS.
    ========================================================================== */
 (function () {
   'use strict';
@@ -11,6 +18,10 @@
   var FOCUSABLE = 'a[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
   var activeModal = null;
   var lastOpener = null;
+
+  function tr(text) {
+    return (window.nacI18n && typeof window.nacI18n.t === 'function') ? window.nacI18n.t(text) : text;
+  }
 
   /* ---------- Toast helper ---------- */
   function showToast(message) {
@@ -31,7 +42,7 @@
     svg.appendChild(use);
 
     var text = document.createElement('span');
-    text.textContent = message;
+    text.textContent = tr(message);
 
     toast.appendChild(svg);
     toast.appendChild(text);
@@ -104,8 +115,45 @@
     });
   }
 
+  /* ---------- Policy edit modal (data-policy-edit) ---------- */
+  function setFieldValue(id, value) {
+    var field = document.getElementById(id);
+    if (field) field.value = value == null ? '' : String(value);
+  }
+
+  function openPolicyEditModal(btn) {
+    var modal = document.getElementById('modalEditPolicy');
+    if (!modal) return;
+    var group = btn.getAttribute('data-group') || '';
+    setFieldValue('edit_group_name', group);
+    setFieldValue('display_group_name', group);
+    setFieldValue('edit_vlan_id', btn.getAttribute('data-vlan-id'));
+    setFieldValue('edit_vlan_name', btn.getAttribute('data-vlan-name'));
+    setFieldValue('edit_session_timeout', btn.getAttribute('data-session-timeout'));
+    setFieldValue('edit_idle_timeout', btn.getAttribute('data-idle-timeout'));
+    modal.classList.remove('hidden');
+  }
+
   /* ---------- Event delegation ---------- */
   document.addEventListener('click', function (event) {
+    // 0. Công tắc chuyển đổi Dark / Light Mode
+    var themeToggle = event.target.closest('[data-theme-toggle]');
+    if (themeToggle) {
+      if (window.nacTheme && typeof window.nacTheme.toggle === 'function') {
+        window.nacTheme.toggle();
+      }
+      return;
+    }
+
+    // 0a. Công tắc chuyển đổi ngôn ngữ VI / EN
+    var langToggle = event.target.closest('[data-lang-toggle]');
+    if (langToggle) {
+      if (window.nacI18n && typeof window.nacI18n.toggle === 'function') {
+        window.nacI18n.toggle();
+      }
+      return;
+    }
+
     // 1. Toggle hiện/ẩn mật khẩu
     var pwToggle = event.target.closest('[data-pw-toggle]');
     if (pwToggle) {
@@ -117,7 +165,7 @@
       input.type = show ? 'text' : 'password';
 
       pwToggle.setAttribute('aria-pressed', show ? 'true' : 'false');
-      pwToggle.setAttribute('aria-label', show ? 'Ẩn mật khẩu' : 'Hiện mật khẩu');
+      pwToggle.setAttribute('aria-label', tr(show ? 'Ẩn mật khẩu' : 'Hiện mật khẩu'));
 
       var use = pwToggle.querySelector('use');
       if (use) use.setAttribute('href', show ? '#i-eye-off' : '#i-eye');
@@ -141,6 +189,26 @@
       return;
     }
 
+    // 3a. Mở modal hiệu chỉnh chính sách VLAN
+    var policyBtn = event.target.closest('[data-policy-edit]');
+    if (policyBtn) {
+      openPolicyEditModal(policyBtn);
+      return;
+    }
+
+    // 3b. Mở modal mở khóa tài khoản (hàm openUnlockModal định nghĩa tại users.html)
+    var unlockBtn = event.target.closest('[data-unlock-user]');
+    if (unlockBtn) {
+      if (typeof window.openUnlockModal === 'function') {
+        window.openUnlockModal(
+          unlockBtn.getAttribute('data-uid') || '',
+          unlockBtn.getAttribute('data-cn') || '',
+          unlockBtn.getAttribute('data-group') || ''
+        );
+      }
+      return;
+    }
+
     // 4. Sao chép clipboard với phản hồi inline
     var copyBtn = event.target.closest('[data-copy-target]');
     if (copyBtn) {
@@ -152,7 +220,7 @@
       var labelEl = copyBtn.querySelector('span');
       var originalLabel = labelEl ? labelEl.textContent : '';
       var done = function () {
-        if (labelEl) labelEl.textContent = 'Đã chép';
+        if (labelEl) labelEl.textContent = tr('Đã chép');
         showToast('Đã sao chép khóa bí mật vào bộ nhớ tạm.');
         window.setTimeout(function () {
           if (labelEl) labelEl.textContent = originalLabel;
@@ -180,6 +248,19 @@
       }
     }
   });
+
+  /* ---------- Xác nhận submit form (data-confirm) ---------- */
+  // Capture phase để chạy trước mọi handler khác; thông điệp là văn bản thuần từ thuộc tính data-*.
+  document.addEventListener('submit', function (event) {
+    var form = event.target;
+    if (!form || typeof form.getAttribute !== 'function') return;
+    var message = form.getAttribute('data-confirm');
+    if (message === null) return;
+    if (!window.confirm(tr(message))) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+    }
+  }, true);
 
   /* ---------- Keyboard: Escape + Tab focus trap ---------- */
   document.addEventListener('keydown', function (event) {

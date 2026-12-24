@@ -28,6 +28,10 @@ authorize {
 	mschap
 	digest
 	suffix
+	# Chặn sớm User-Name chứa ký tự đặc biệt LDAP / payload Injection trước khi gọi rlm_ldap
+	if (&User-Name && ("%{%{Stripped-User-Name}:-%{User-Name}}" !~ /^[a-zA-Z0-9_.-]{1,64}$/)) {
+		reject
+	}
 	eap {
 		ok = return
 	}
