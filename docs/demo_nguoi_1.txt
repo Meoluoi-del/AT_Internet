@@ -1,0 +1,127 @@
+================================================================================
+KỊCH BẢN DEMO GIAO DIỆN - NGƯỜI 1 (PHẦN 1 / 3)
+Chủ đề   : Quản trị tập trung (AAA), Tài khoản OpenLDAP, Dynamic VLAN & RBAC
+Thời lượng: 3 phút 15 giây (Mốc giờ: 0:00 - 3:15)
+Vai trò  : Quản trị viên hạ tầng (admin) & Kiểm toán viên (auditor)
+================================================================================
+
+[0. CHUẨN BỊ TRƯỚC KHI LÊN TRÌNH BÀY]
+--------------------------------------------------------------------------------
+- Đảm bảo 5 container Docker đang chạy:
+  nac_ldap, nac_mariadb, nac_radius, nac_dashboard, nac_proxy.
+- Mở sẵn Cửa sổ trình duyệt 1 (trình duyệt thường) tại: https://localhost/login
+  (đã bấm chấp nhận chứng chỉ HTTPS nội bộ trước).
+- Ghi nhớ mật khẩu đăng nhập:
+  + Tài khoản admin   : xem biến DASHBOARD_ADMIN_PASSWORD trong file .env
+  + Tài khoản auditor : xem biến DASHBOARD_AUDITOR_PASSWORD trong file .env
+- Mở sẵn 1 cửa sổ PowerShell tại D:\AT_Internet, chuẩn bị sẵn lệnh:
+  python tests\simulate_auth.py sv_an P@ssword123!
+- Chạy trước lệnh này để chuẩn bị dữ liệu cho Người 3 ở phần cuối:
+  python tests\simulate_accounting.py demo
+
+
+================================================================================
+[BƯỚC 1.1] 0:00 - 0:45 | ĐĂNG NHẬP HTTPS & TỔNG QUAN HỆ THỐNG AAA
+================================================================================
+* Thao tác trên giao diện:
+  1. Tại Cửa sổ 1 (https://localhost/login), chỉ thanh địa chỉ đang chạy HTTPS.
+  2. Nhập tài khoản: admin + mật khẩu -> bấm "Đăng nhập Hệ Thống".
+  3. Hệ thống chuyển vào trang "Tổng quan (Overview)" (/).
+
+* Kết quả kỳ vọng:
+  - Vào được Bảng điều khiển trung tâm (AAA Console).
+  - Góc trên bên phải hiển thị nhãn xanh "HttpOnly Session Active".
+  - Hiển thị 4 thẻ thống kê: Tổng tài khoản LDAP, Phân đoạn VLAN (10, 20, 30, 99),
+    Từ chối truy cập (Access-Reject hôm nay), Tài khoản Cách ly (VLAN 99).
+
+* Lời thuyết trình gợi ý:
+  "Xin chào thầy cô và các bạn. Nhóm em xin trình bày demo hệ thống Quản lý truy
+  cập mạng và xác thực tập trung NAC & IAM. Đầu tiên ở vai trò quản trị viên, toàn
+  bộ giao diện đều được bảo vệ qua Nginx Reverse Proxy với HTTPS TLS 1.3 và phiên
+  Cookie HttpOnly. Tại trang Tổng quan, quản trị viên nắm được toàn bộ trạng thái
+  danh tính trên OpenLDAP, 4 phân đoạn Dynamic VLAN và các cảnh báo truy cập."
+
+
+================================================================================
+[BƯỚC 1.2] 0:45 - 1:45 | QUẢN LÝ VÒNG ĐỜI TÀI KHOẢN OPENLDAP (/users)
+================================================================================
+* Thao tác trên giao diện:
+  1. Bấm menu bên trái: "Tài khoản LDAP" (/users).
+  2. Nhấn phím "/" trên bàn phím -> gõ nhanh "gv_" để minh họa lọc tức thì ->
+     bấm nút Xóa tìm kiếm để hiện lại toàn bộ danh sách.
+  3. Bấm nút "Thêm Tài Khoản Mới" ở góc trên bên phải.
+  4. Điền biểu mẫu:
+     - Username (UID) : gv_demo
+     - Họ và Tên      : Nguyen Van Demo
+     - Họ (SN)        : Nguyen
+     - Email          : gv_demo@ptit.edu.vn
+     - Mật khẩu       : Ptit@2026Strong!
+     - Nhóm phân quyền: giangvien (VLAN 30 - Nghiệp vụ)
+  5. Bấm "Tạo User LDAP".
+
+* Kết quả kỳ vọng:
+  - Hiện thông báo tạo thành công.
+  - Tài khoản gv_demo xuất hiện ngay trong bảng với nhãn "giangvien", "VLAN 30",
+    trạng thái "Hoạt động".
+
+* Lời thuyết trình gợi ý:
+  "Toàn bộ tài khoản được quản lý tập trung tại OpenLDAP làm nguồn danh tính duy
+  nhất. Khi admin tạo mới một giảng viên như gv_demo, hệ thống bắt buộc chính sách
+  mật khẩu mạnh tối thiểu 12 ký tự đủ 4 loại ký tự, tự động băm mật khẩu theo chuẩn
+  Salted SSHA và đồng bộ qua kênh mã hóa LDAPS cổng 636, không truyền rõ trên mạng."
+
+
+================================================================================
+[BƯỚC 1.3] 1:45 - 2:35 | THAY ĐỔI CHÍNH SÁCH DYNAMIC VLAN NÓNG (/policies)
+================================================================================
+* Thao tác trên giao diện:
+  1. Bấm menu bên trái: "Chính sách VLAN" (/policies).
+  2. Tại thẻ nhóm "sinhvien" (đang là VLAN 20), bấm nút "Hiệu chỉnh VLAN".
+  3. Sửa ô "Mã VLAN ID gán động" từ 20 -> 25 -> bấm "Lưu Chính Sách".
+  4. Bật cửa sổ PowerShell, chạy lệnh kiểm chứng xác thực RADIUS:
+     python tests\simulate_auth.py sv_an P@ssword123!
+  5. Quay lại trình duyệt, bấm "Hiệu chỉnh VLAN" đổi nhóm "sinhvien" về lại 20
+     rồi bấm "Lưu Chính Sách" để trả lại cấu hình chuẩn cho Người 2 và Người 3.
+
+* Kết quả kỳ vọng:
+  - Thẻ sinhvien đổi sang số 25 ngay lập tức.
+  - Kết quả terminal in ra: Access-Accept và Assigned Dynamic VLAN: 25 mà không
+    cần khởi động lại FreeRADIUS.
+
+* Lời thuyết trình gợi ý:
+  "Điểm mạnh của kiến trúc NAC là cấp phát VLAN động. Khi em đổi chính sách của
+  nhóm sinhvien từ VLAN 20 sang 25 trên giao diện Web và gửi ngay gói tin xác thực
+  RADIUS cho tài khoản sv_an, FreeRADIUS lập tức trả về VLAN 25 mà không cần
+  restart dịch vụ. Bây giờ em xin đổi lại về VLAN 20 như mặc định."
+
+
+================================================================================
+[BƯỚC 1.4] 2:35 - 3:15 | PHÂN QUYỀN AUDITOR (CHỈ ĐỌC) & CHUYỂN MIC
+================================================================================
+* Thao tác trên giao diện:
+  1. Bấm nút "Đăng xuất an toàn (SLO)" ở góc dưới cùng bên trái (biểu tượng logout).
+  2. Đăng nhập bằng tài khoản: auditor + mật khẩu.
+  3. Click nhanh sang trang "Tài khoản LDAP" và "Chính sách VLAN".
+
+* Kết quả kỳ vọng:
+  - Góc trên bên phải hiện nhãn màu vàng: "Chế độ Auditor (Chỉ đọc)".
+  - Ở trang Tài khoản LDAP: không có nút "Thêm Tài Khoản Mới", cột Thao tác chỉ
+    hiện chữ "Chỉ xem".
+  - Ở trang Chính sách VLAN: không có nút "Hiệu chỉnh VLAN".
+
+* Lời chuyển mic sang Người 2:
+  "Cuối phần của em là cơ chế phân quyền theo vai trò RBAC. Khi đăng nhập bằng tài
+  khoản Auditor, hệ thống khóa hoàn toàn mọi nút thêm, sửa, xóa và chặn ở cả tầng
+  API phía sau, đảm bảo nguyên tắc đặc quyền tối thiểu. Tiếp theo, xin mời bạn
+  [Tên Người 2] trình bày trải nghiệm của người dùng cuối với tự đăng ký, xác thực
+  2 lớp MFA và hệ sinh thái SSO."
+
+
+================================================================================
+[LƯU Ý PHÒNG SỰ CỐ CHO NGƯỜI 1]
+--------------------------------------------------------------------------------
+- Nếu tài khoản gv_demo đã tồn tại từ lần chạy thử trước: chỉ cần đổi sang tên
+  gv_demo02 (hoặc xóa gv_demo trước buổi báo cáo).
+- Nhớ đổi nhóm sinhvien từ VLAN 25 về lại VLAN 20 trước khi chuyển sang Người 2.
+- KHÔNG thử đăng nhập sai 5 lần liên tiếp trên /login (sẽ bị khóa IP 60 phút).
+================================================================================

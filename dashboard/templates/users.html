@@ -35,7 +35,7 @@
                 <span>Đang hoạt động (Có thể cách ly)</span>
             </p>
             <p class="stat-value is-ok" id="statActiveCount">{{ active_count }}</p>
-            <span class="stat-meta">VLAN 10, 20, 30 &bull; Bấm để lọc</span>
+            <span class="stat-meta">VLAN {{ vlan_map.quantri }}, {{ vlan_map.sinhvien }}, {{ vlan_map.giangvien }} &bull; Bấm để lọc</span>
         </div>
         <span class="stat-icon"><svg class="icon" aria-hidden="true"><use href="#i-shield-check"/></svg></span>
     </button>
@@ -101,10 +101,10 @@
                 <svg class="input-icon icon" aria-hidden="true"><use href="#i-filter"/></svg>
                 <select id="userGroupFilter" onchange="handleGroupFilterChange(this.value)" class="select has-icon">
                     <option value="all">Tất cả nhóm</option>
-                    <option value="sinhvien">sinhvien (VLAN 20)</option>
-                    <option value="giangvien">giangvien (VLAN 30)</option>
-                    <option value="quantri">quantri (VLAN 10)</option>
-                    <option value="quarantine">quarantine (VLAN 99)</option>
+                    <option value="sinhvien">sinhvien (VLAN {{ vlan_map.sinhvien }})</option>
+                    <option value="giangvien">giangvien (VLAN {{ vlan_map.giangvien }})</option>
+                    <option value="quantri">quantri (VLAN {{ vlan_map.quantri }})</option>
+                    <option value="quarantine">quarantine (VLAN {{ vlan_map.quarantine }})</option>
                 </select>
             </div>
         </div>
@@ -320,9 +320,9 @@
             <div class="field">
                 <label class="label" for="unlockTargetGroup">Chọn nhóm quyền khôi phục (Target Group) <span class="req">*</span></label>
                 <select name="target_group" id="unlockTargetGroup" class="select" style="font-family:var(--mono);">
-                    <option value="sinhvien">sinhvien (VLAN 20 - Học tập)</option>
-                    <option value="giangvien">giangvien (VLAN 30 - Nghiệp vụ)</option>
-                    <option value="quantri">quantri (VLAN 10 - Quản trị mạng)</option>
+                    <option value="sinhvien">sinhvien (VLAN {{ vlan_map.sinhvien }} - Học tập)</option>
+                    <option value="giangvien">giangvien (VLAN {{ vlan_map.giangvien }} - Nghiệp vụ)</option>
+                    <option value="quantri">quantri (VLAN {{ vlan_map.quantri }} - Quản trị mạng)</option>
                 </select>
                 <span class="hint">Người dùng sẽ được chuyển ra khỏi nhóm <code class="mono">quarantine</code> và kết nối vào VLAN chỉ định.</span>
             </div>
@@ -400,10 +400,10 @@
             <div class="field">
                 <label class="label" for="addGroup">Nhóm phân quyền (Group) <span class="req">*</span></label>
                 <select name="group" id="addGroup" class="select" style="font-family:var(--mono);">
-                    <option value="sinhvien">sinhvien (VLAN 20 - Học tập)</option>
-                    <option value="giangvien">giangvien (VLAN 30 - Nghiệp vụ)</option>
-                    <option value="quantri">quantri (VLAN 10 - Quản trị mạng)</option>
-                    <option value="quarantine">quarantine (VLAN 99 - Cách ly)</option>
+                    <option value="sinhvien">sinhvien (VLAN {{ vlan_map.sinhvien }} - Học tập)</option>
+                    <option value="giangvien">giangvien (VLAN {{ vlan_map.giangvien }} - Nghiệp vụ)</option>
+                    <option value="quantri">quantri (VLAN {{ vlan_map.quantri }} - Quản trị mạng)</option>
+                    <option value="quarantine">quarantine (VLAN {{ vlan_map.quarantine }} - Cách ly)</option>
                 </select>
             </div>
 

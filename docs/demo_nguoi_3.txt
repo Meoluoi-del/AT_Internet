@@ -1,0 +1,125 @@
+================================================================================
+KỊCH BẢN DEMO GIAO DIỆN - NGƯỜI 3 (PHẦN 3 / 3)
+Chủ đề   : Cách ly Zero-Trust (VLAN 99), Active Defense Real-time & Audit Hash-Chain
+Thời lượng: 3 phút 15 giây (Mốc giờ: 6:45 - 10:00)
+Vai trò  : Chuyên viên vận hành an ninh mạng (SOC / Incident Response)
+================================================================================
+
+[0. CHUẨN BỊ TRƯỚC KHI LÊN TRÌNH BÀY]
+--------------------------------------------------------------------------------
+- Sắp xếp 2 cửa sổ trình duyệt để dễ chia đôi màn hình (trái/phải):
+  + Cửa sổ 1 (Trái - Trình duyệt thường): dùng tài khoản admin.
+  + Cửa sổ 2 (Phải - Cửa sổ Ẩn danh)    : dùng tài khoản sv_binh / P@ssword123!.
+- Chuẩn bị sẵn cửa sổ PowerShell nhỏ ở góc màn hình tại D:\AT_Internet với lệnh:
+  python tests\simulate_bruteforce.py sv_test
+- Đảm bảo trước buổi bảo vệ:
+  + Tài khoản sv_binh và sv_test đang ở trạng thái "Hoạt động" (nhóm sinhvien).
+  + Đã chạy sẵn lệnh "python tests\simulate_accounting.py demo" từ đầu buổi để
+    trang Phiên trực tuyến (Acct) có sẵn dữ liệu đẹp.
+
+
+================================================================================
+[BƯỚC 3.1] 6:45 - 7:55 | CÁCH LY THỦ CÔNG ZERO-TRUST (VLAN 99) & MỞ KHÓA
+================================================================================
+* Thao tác trên giao diện (đặt 2 cửa sổ cạnh nhau):
+  1. Cửa sổ 1 (Trái): Nếu đang là auditor thì đăng xuất -> đăng nhập "admin" ->
+     vào menu "Tài khoản LDAP" (/users).
+  2. Cửa sổ 2 (Phải - Ẩn danh): Đăng nhập tài khoản "sv_binh" / "P@ssword123!" ->
+     từ Cổng SSO mở trang "QLĐT / LMS" (/apps/qldt) để thấy đang truy cập bình
+     thường.
+  3. Cửa sổ 1 (Admin): Tìm dòng "sv_binh" -> bấm nút đỏ "Cách ly" -> bấm OK xác
+     nhận.
+  4. Cửa sổ 2 (sv_binh): Nhấn F5 trên trang QLĐT (sau đó có thể mở thử /sso/portal).
+  5. Cửa sổ 1 (Admin): Bấm thẻ lọc đỏ "Đang bị cách ly (Cần mở khóa)" -> bấm nút
+     "Mở khóa" ở dòng sv_binh -> chọn nhóm khôi phục "sinhvien (VLAN 20)" -> bấm
+     "Xác nhận Mở Khóa".
+
+* Kết quả kỳ vọng:
+  - Ngay khi admin bấm Cách ly: dòng sv_binh đổi sang nhãn đỏ "quarantine" /
+    "VLAN 99"; hệ thống thu hồi tức thì phiên SSO (Instant SLO) và chặn IP liên
+    kết.
+  - Trên Cửa sổ 2: sv_binh bấm F5 lập tức bị đá văng khỏi QLĐT; nếu ở Cổng SSO
+    thì toàn bộ nút truy cập ứng dụng bị vô hiệu hóa thành "Bị khóa cách ly
+    (VLAN 99)".
+  - Sau khi admin bấm Mở khóa: sv_binh trở về trạng thái Hoạt động (VLAN 20) và
+    IP được giải phóng.
+
+* Lời thuyết trình gợi ý:
+  "Ở phần cuối cùng, em xin trình bày khả năng ứng phó sự cố theo mô hình
+  Zero-Trust. Bên phải là sinh viên sv_binh đang sử dụng bình thường hệ thống QLĐT.
+  Khi quản trị viên phát hiện bất thường và bấm nút Cách ly ở màn hình bên trái,
+  sv_binh lập tức bị đẩy sang VLAN 99, toàn bộ phiên ứng dụng SSO bị thu hồi tức
+  thì và IP bị phong tỏa — nhấn F5 là bị đá văng ngay. Sau khi xử lý xong sự cố,
+  admin chỉ cần chọn nhóm khôi phục và bấm Mở khóa để trả lại quyền truy cập."
+
+
+================================================================================
+[BƯỚC 3.2] 7:55 - 9:05 | PHÒNG VỆ CHỦ ĐỘNG (ACTIVE DEFENSE BRUTE-FORCE REAL-TIME)
+================================================================================
+* Thao tác trên giao diện + PowerShell:
+  1. Phóng to Cửa sổ 1 (Admin) đang mở trang "Tài khoản LDAP" (/users) — KHÔNG
+     cần bấm F5.
+  2. Bật cửa sổ PowerShell nhỏ ở góc dưới màn hình, chạy lệnh:
+     python tests\simulate_bruteforce.py sv_test
+  3. Quan sát và chỉ trực tiếp lên màn hình trong ~15 giây script chạy:
+     - Lần sai 1 -> 5: trên đầu trang tự bật BANNER VÀNG nhảy số trực tiếp
+       "Đang phát hiện cuộc tấn công dò mật khẩu vào tài khoản sv_test: x/6 lần".
+     - Chạm lần sai thứ 6: tự bật BANNER ĐỎ "[CẢNH BÁO MỨC ĐỎ] ACTIVE DEFENSE"
+       thông báo tự động cô lập sv_test sang VLAN 99; dòng sv_test trong bảng tự
+       đổi sang màu đỏ kèm nút "Mở khóa".
+     - Chỉ xuống cửa sổ PowerShell: sau 12 giây, script gửi lại ĐÚNG mật khẩu
+       "P@ssword123!" nhưng FreeRADIUS vẫn ép sv_test nhận "VLAN 99 (QUARANTINE)".
+  4. (Nếu còn thời gian nhanh 5 giây) Bấm nút "Mở khóa / Xử lý ngay" trên banner
+     đỏ -> mở khóa sv_test về nhóm sinhvien.
+
+* Lời thuyết trình gợi ý:
+  "Ngoài cách ly thủ công, hệ thống còn có tiến trình Active Defense chạy ngầm giám
+  sát tấn công Brute-force. Khi em chạy script giả lập tấn công dò mật khẩu vào
+  tài khoản sv_test, không cần tải lại trang, giao diện tự động cập nhật cảnh báo
+  vàng từng lần thử sai. Vừa đạt ngưỡng 6 lần trong 3 phút, hệ thống tự động bật
+  cảnh báo mức đỏ, chuyển sv_test sang nhóm quarantine trên OpenLDAP. Như thầy cô
+  thấy trên terminal, kể cả sau đó kẻ tấn công dò ra đúng mật khẩu thì FreeRADIUS
+  vẫn ép rơi vào phân đoạn cách ly VLAN 99."
+
+
+================================================================================
+[BƯỚC 3.3] 9:05 - 10:00 | LOGS, ACCOUNTING & AUDIT LOG SHA-256 HASH-CHAIN
+================================================================================
+* Thao tác trên giao diện (Cửa sổ 1 - Admin):
+  1. Bấm menu "Log Xác thực (RADIUS)" (/logs):
+     - Chỉ nhanh danh sách Access-Reject vừa phát sinh từ sv_test và cột mật khẩu
+       đều được che bằng ký tự "••••••••" (không lưu lộ mật khẩu).
+  2. Bấm menu "Phiên trực tuyến (Acct)" (/sessions):
+     - Chỉ nhanh bảng phiên đang mở (IP NAS, IP cấp phát, thời lượng, lưu lượng
+       In/Out KB nhận từ giao thức RADIUS Accounting RFC 2866).
+  3. Bấm menu "Nhật ký Audit Admin" (/audit) — ĐÂY LÀ MÀN HÌNH CHỐT BÀI:
+     - Chỉ vào khung cảnh báo màu xanh đầu trang:
+       "Xác thực mật mã toàn vẹn (SHA-256 Hash-Chain): Chuỗi nguyên vẹn (Verified)"
+     - Chỉ bảng bên dưới ghi vết đầy đủ mọi thao tác suốt 10 phút demo
+       (CREATE_USER, UPDATE_POLICY, SELF_REGISTER, ENABLE_MFA, SSO_SINGLE_LOGOUT,
+       MANUAL_QUARANTINE, AUTO_QUARANTINE_BRUTEFORCE, UNLOCK_USER) kèm cột Hash
+       SHA-256 móc xích.
+
+* Lời kết thúc bài trình bày:
+  "Cuối cùng là khả năng giám sát và điều tra số. Mọi lượt đăng nhập mạng được lưu
+  tại Log RADIUS, phiên kết nối lưu tại Accounting, và toàn bộ hành vi quản trị hay
+  tự động cô lập đều ghi vào bảng Audit Log chỉ cho phép ghi thêm (Append-Only) có
+  Trigger chống sửa xóa trong MariaDB, đồng thời liên kết bằng chuỗi băm mật mã
+  SHA-256 Hash-Chain để chống chối bỏ. Trên đây là toàn bộ phần demo hệ thống của
+  nhóm em, xin cảm ơn thầy cô đã lắng nghe và rất mong nhận được câu hỏi góp ý ạ!"
+
+
+================================================================================
+[LƯU Ý PHÒNG SỰ CỐ & DỰ PHÒNG HỎI ĐÁP CHO NGƯỜI 3]
+--------------------------------------------------------------------------------
+- Nếu bước Cách ly sv_binh làm chính IP máy demo bị chặn khi sv_binh thử tải lại
+  /login ở Cửa sổ 2 (vì cả 2 cửa sổ dùng chung IP 127.0.0.1/máy demo):
+  -> Ngay sau khi Admin bấm "Mở khóa" sv_binh, hệ thống sẽ tự động giải phóng IP.
+  -> Hoặc luôn thủ sẵn lệnh cứu hộ CLI trong PowerShell nếu cần mở khóa tức thì:
+     docker exec nac_dashboard python cli.py unlock-ip --all
+- Nếu hội đồng hỏi về "Quên mật khẩu": mở /forgot-password chỉ rõ thông báo thống
+  nhất chống dò tài khoản (Anti-User Enumeration) và mặc định DEMO_MODE=false.
+- Nếu hội đồng hỏi về kiểm thử bảo mật sâu hơn (CSRF, Session Fixation, OAuth2
+  PKCE, TLS 1.3, Log Tampering): giới thiệu bộ 23 script tự động trong thư mục
+  tests/ và dashboard/.
+================================================================================

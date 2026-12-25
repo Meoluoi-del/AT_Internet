@@ -27,7 +27,7 @@
             <thead>
                 <tr>
                     <th class="text-right">ID</th>
-                    <th>Thời điểm (Timestamp)</th>
+                    <th>Thời điểm (UTC+7)</th>
                     <th>Tài khoản (Username)</th>
                     <th>Kết quả xác thực</th>
                     <th>Mật khẩu nhập (Masked)</th>
@@ -39,7 +39,7 @@
                     {% for log in logs %}
                     <tr>
                         <td class="mono muted text-right">{{ log.id }}</td>
-                        <td class="mono muted">{{ log.authdate }}</td>
+                        <td class="mono muted" title="UTC (DB): {{ log.authdate }}">{{ log.authdate | format_vn_time }}</td>
                         <td class="mono"><strong>{{ log.username }}</strong></td>
                         <td>
                             {% if log.reply == 'Access-Accept' %}

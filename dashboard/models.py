@@ -13,7 +13,7 @@ from mfa import encrypt_mfa_secret, decrypt_mfa_secret, is_encrypted_mfa_secret
 
 logger = logging.getLogger(__name__)
 
-def get_db_connection():
+def get_db_connection(autocommit: bool = True):
     return pymysql.connect(
         host=Config.DB_HOST,
         port=Config.DB_PORT,
@@ -21,10 +21,17 @@ def get_db_connection():
         password=Config.DB_PASSWORD,
         database=Config.DB_NAME,
         cursorclass=DictCursor,
-        autocommit=True
+        autocommit=autocommit
     )
 
 class DBManager:
+    DEFAULT_GROUP_VLAN_MAP = {
+        'quantri': 10,
+        'sinhvien': 20,
+        'giangvien': 30,
+        'quarantine': 99,
+    }
+
     @staticmethod
     def get_policies():
         conn = get_db_connection()
@@ -34,6 +41,27 @@ class DBManager:
                 return cursor.fetchall()
         finally:
             conn.close()
+
+    @staticmethod
+    def get_group_vlan_map() -> dict:
+        """Trả về dict {group_name: vlan_id (int)} đọc động từ policy_matrix (fallback về mặc định nếu lỗi DB)."""
+        vlan_map = dict(DBManager.DEFAULT_GROUP_VLAN_MAP)
+        try:
+            for p in DBManager.get_policies():
+                group_name = p.get('group_name')
+                vlan_id = p.get('vlan_id')
+                if group_name and vlan_id is not None:
+                    vlan_map[group_name] = int(vlan_id)
+        except Exception:
+            pass
+        return vlan_map
+
+    @staticmethod
+    def get_group_vlan(group_name: str, default: int = 99) -> int:
+        """Tra cứu VLAN hiện tại của nhóm từ policy_matrix."""
+        if not group_name:
+            return default
+        return DBManager.get_group_vlan_map().get(group_name, default)
 
     @staticmethod
     def update_policy(group_name: str, vlan_id: int, vlan_name: str, session_timeout: int, idle_timeout: int):
@@ -124,7 +152,9 @@ class DBManager:
 
     @staticmethod
     def add_audit_log(actor: str, action: str, target: str, old_val: str = "", new_val: str = "", ip: str = "127.0.0.1", old_value: str = "", new_value: str = ""):
-        conn = get_db_connection()
+        """Ghi nhận audit log nối chuỗi SHA-256 Hash-Chain tuần tự (chống race condition bằng GET_LOCK)."""
+        conn = get_db_connection(autocommit=False)
+        lock_acquired = False
         try:
             final_old = old_val or old_value or ""
             final_new = new_val or new_value or ""
@@ -132,15 +162,21 @@ class DBManager:
             created_at_str = now_dt.strftime('%Y-%m-%d %H:%M:%S')
 
             with conn.cursor() as cursor:
+                cursor.execute("SELECT GET_LOCK('nac_audit_log_chain', 10) AS got_lock")
+                lock_row = cursor.fetchone()
+                if not lock_row or lock_row.get('got_lock') != 1:
+                    raise RuntimeError("Không thể chiếm khóa ghi audit_logs (timeout).")
+                lock_acquired = True
+
                 # Lấy record_hash của bản ghi gần nhất để tạo liên kết Hash-Chain
                 cursor.execute("SELECT record_hash FROM audit_logs ORDER BY id DESC LIMIT 1")
                 last_record = cursor.fetchone()
-                
-                if last_record and last_record.get('record_hash') and last_record['record_hash'] != '0'*64:
+
+                if last_record and last_record.get('record_hash') and last_record['record_hash'] != '0' * 64:
                     prev_hash = last_record['record_hash']
                 else:
                     prev_hash = '0' * 64
-                
+
                 record_hash = DBManager.compute_record_hash(
                     prev_hash=prev_hash,
                     actor=actor,
@@ -156,7 +192,20 @@ class DBManager:
                     INSERT INTO audit_logs (actor_username, action, target, old_value, new_value, ip_address, created_at, prev_hash, record_hash)
                     VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
                 """, (actor, action, target, final_old, final_new, ip, created_at_str, prev_hash, record_hash))
+                conn.commit()
+        except Exception:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            raise
         finally:
+            if lock_acquired:
+                try:
+                    with conn.cursor() as cursor:
+                        cursor.execute("SELECT RELEASE_LOCK('nac_audit_log_chain')")
+                except Exception:
+                    pass
             conn.close()
 
     @staticmethod
@@ -435,40 +484,75 @@ class DBManager:
 
     @staticmethod
     def record_mfa_failed_attempt(username: str, max_attempts: int = 3, lock_minutes: int = 10) -> dict:
-        """Ghi nhận lần nhập sai mã OTP. Nếu sai >= max_attempts (3 lần) thì khóa lock_minutes (10 phút)."""
-        conn = get_db_connection()
+        """Ghi nhận lần nhập sai mã OTP nguyên tử (chống lost update khi gửi song song)."""
+        conn = get_db_connection(autocommit=False)
         try:
             with conn.cursor() as cursor:
-                cursor.execute("SELECT failed_otp_attempts FROM user_mfa WHERE username = %s", (username,))
+                cursor.execute("SELECT failed_otp_attempts FROM user_mfa WHERE username = %s FOR UPDATE", (username,))
                 row = cursor.fetchone()
-                current_fails = (row['failed_otp_attempts'] or 0) if row else 0
-                new_fails = current_fails + 1
-                
+                if not row:
+                    conn.rollback()
+                    return {
+                        'is_locked': False,
+                        'failed_attempts': 0,
+                        'remaining_attempts': max_attempts,
+                        'lock_minutes': lock_minutes
+                    }
+                new_fails = (row['failed_otp_attempts'] or 0) + 1
                 if new_fails >= max_attempts:
                     cursor.execute("""
-                        UPDATE user_mfa 
+                        UPDATE user_mfa
                         SET failed_otp_attempts = %s,
                             otp_locked_until = DATE_ADD(NOW(), INTERVAL %s MINUTE)
                         WHERE username = %s
                     """, (new_fails, lock_minutes, username))
+                    conn.commit()
                     return {
                         'is_locked': True,
                         'failed_attempts': new_fails,
                         'remaining_attempts': 0,
                         'lock_minutes': lock_minutes
                     }
-                else:
-                    cursor.execute("""
-                        UPDATE user_mfa 
-                        SET failed_otp_attempts = %s 
-                        WHERE username = %s
-                    """, (new_fails, username))
-                    return {
-                        'is_locked': False,
-                        'failed_attempts': new_fails,
-                        'remaining_attempts': max_attempts - new_fails,
-                        'lock_minutes': lock_minutes
-                    }
+                cursor.execute("""
+                    UPDATE user_mfa
+                    SET failed_otp_attempts = %s
+                    WHERE username = %s
+                """, (new_fails, username))
+                conn.commit()
+                return {
+                    'is_locked': False,
+                    'failed_attempts': new_fails,
+                    'remaining_attempts': max_attempts - new_fails,
+                    'lock_minutes': lock_minutes
+                }
+        except Exception:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            raise
+        finally:
+            conn.close()
+
+    @staticmethod
+    def claim_mfa_step(username: str, matched_step: int) -> bool:
+        """Chiếm quyền sử dụng time-step TOTP nguyên tử (chống replay song song)."""
+        if not username or matched_step is None:
+            return False
+        conn = get_db_connection()
+        try:
+            with conn.cursor() as cursor:
+                cursor.execute("""
+                    UPDATE user_mfa
+                    SET failed_otp_attempts = 0,
+                        otp_locked_until = NULL,
+                        last_used_at = NOW(),
+                        last_verified_step = %s
+                    WHERE username = %s
+                      AND is_enabled = 1
+                      AND (last_verified_step IS NULL OR last_verified_step < %s)
+                """, (int(matched_step), username, int(matched_step)))
+                return cursor.rowcount == 1
         finally:
             conn.close()
 
@@ -594,39 +678,35 @@ class DBManager:
     @staticmethod
     def record_dashboard_ip_failure(ip_address: str, target_user: str = "UNKNOWN", max_attempts: int = 5, lock_minutes: int = 60) -> dict:
         """
-        Ghi nhận lần đăng nhập sai của IP khi thử username không tồn tại trong hệ thống.
+        Ghi nhận lần đăng nhập sai của IP nguyên tử (chống lost update khi gửi song song).
         Chỉ theo dõi và khóa IP, tuyệt đối không tạo bản ghi khóa cho tài khoản không tồn tại.
         """
-        conn = get_db_connection()
+        conn = get_db_connection(autocommit=False)
         try:
             with conn.cursor() as cursor:
                 new_ip_fails = 1
                 if ip_address:
-                    cursor.execute("SELECT failed_attempts FROM dashboard_ip_lockouts WHERE ip_address = %s", (ip_address,))
+                    cursor.execute("""
+                        INSERT INTO dashboard_ip_lockouts (ip_address, failed_attempts, blocked_until, last_attempt_at, last_target_user)
+                        VALUES (%s, 1, NULL, NOW(), %s)
+                        ON DUPLICATE KEY UPDATE
+                            failed_attempts = failed_attempts + 1,
+                            last_attempt_at = NOW(),
+                            last_target_user = VALUES(last_target_user)
+                    """, (ip_address, target_user))
+                    cursor.execute(
+                        "SELECT failed_attempts FROM dashboard_ip_lockouts WHERE ip_address = %s FOR UPDATE",
+                        (ip_address,)
+                    )
                     row_ip = cursor.fetchone()
-                    if row_ip:
-                        new_ip_fails = (row_ip['failed_attempts'] or 0) + 1
-                    
+                    new_ip_fails = row_ip['failed_attempts'] if row_ip else 1
                     if new_ip_fails >= max_attempts:
                         cursor.execute("""
-                            INSERT INTO dashboard_ip_lockouts (ip_address, failed_attempts, blocked_until, last_attempt_at, last_target_user)
-                            VALUES (%s, %s, DATE_ADD(NOW(), INTERVAL %s MINUTE), NOW(), %s)
-                            ON DUPLICATE KEY UPDATE 
-                                failed_attempts = VALUES(failed_attempts),
-                                blocked_until = VALUES(blocked_until),
-                                last_attempt_at = VALUES(last_attempt_at),
-                                last_target_user = VALUES(last_target_user)
-                        """, (ip_address, new_ip_fails, lock_minutes, target_user))
-                    else:
-                        cursor.execute("""
-                            INSERT INTO dashboard_ip_lockouts (ip_address, failed_attempts, blocked_until, last_attempt_at, last_target_user)
-                            VALUES (%s, %s, NULL, NOW(), %s)
-                            ON DUPLICATE KEY UPDATE 
-                                failed_attempts = VALUES(failed_attempts),
-                                last_attempt_at = VALUES(last_attempt_at),
-                                last_target_user = VALUES(last_target_user)
-                        """, (ip_address, new_ip_fails, target_user))
-
+                            UPDATE dashboard_ip_lockouts
+                            SET blocked_until = DATE_ADD(NOW(), INTERVAL %s MINUTE)
+                            WHERE ip_address = %s
+                        """, (lock_minutes, ip_address))
+                conn.commit()
                 is_blocked = (new_ip_fails >= max_attempts)
                 return {
                     'is_blocked': is_blocked,
@@ -634,75 +714,71 @@ class DBManager:
                     'remaining_attempts': max(0, max_attempts - new_ip_fails),
                     'lock_minutes': lock_minutes
                 }
+        except Exception:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            raise
         finally:
             conn.close()
 
     @staticmethod
     def record_dashboard_login_failure(username: str, ip_address: str, max_attempts: int = 5, lock_minutes: int = 60) -> dict:
         """
-        Ghi nhận lần đăng nhập sai.
+        Ghi nhận lần đăng nhập sai nguyên tử (chống lost update khi gửi song song).
         Cập nhật đồng thời cho cả Tài khoản (username) và Địa chỉ IP (ip_address).
-        Nếu số lần thử sai >= max_attempts (5 lần) -> Khóa kép cả Tài khoản và IP trong lock_minutes (60 phút = 1 tiếng).
         """
-        conn = get_db_connection()
+        conn = get_db_connection(autocommit=False)
         try:
             with conn.cursor() as cursor:
-                # 1. Cập nhật cho tài khoản username (nếu có username)
                 new_acc_fails = 1
                 if username:
-                    cursor.execute("SELECT failed_attempts FROM dashboard_account_lockouts WHERE username = %s", (username,))
+                    cursor.execute("""
+                        INSERT INTO dashboard_account_lockouts (username, failed_attempts, locked_until, last_failed_at, last_failed_ip)
+                        VALUES (%s, 1, NULL, NOW(), %s)
+                        ON DUPLICATE KEY UPDATE
+                            failed_attempts = failed_attempts + 1,
+                            last_failed_at = NOW(),
+                            last_failed_ip = VALUES(last_failed_ip)
+                    """, (username, ip_address))
+                    cursor.execute(
+                        "SELECT failed_attempts FROM dashboard_account_lockouts WHERE username = %s FOR UPDATE",
+                        (username,)
+                    )
                     row_acc = cursor.fetchone()
-                    if row_acc:
-                        new_acc_fails = (row_acc['failed_attempts'] or 0) + 1
-                    
+                    new_acc_fails = row_acc['failed_attempts'] if row_acc else 1
                     if new_acc_fails >= max_attempts:
                         cursor.execute("""
-                            INSERT INTO dashboard_account_lockouts (username, failed_attempts, locked_until, last_failed_at, last_failed_ip)
-                            VALUES (%s, %s, DATE_ADD(NOW(), INTERVAL %s MINUTE), NOW(), %s)
-                            ON DUPLICATE KEY UPDATE 
-                                failed_attempts = VALUES(failed_attempts),
-                                locked_until = VALUES(locked_until),
-                                last_failed_at = VALUES(last_failed_at),
-                                last_failed_ip = VALUES(last_failed_ip)
-                        """, (username, new_acc_fails, lock_minutes, ip_address))
-                    else:
-                        cursor.execute("""
-                            INSERT INTO dashboard_account_lockouts (username, failed_attempts, locked_until, last_failed_at, last_failed_ip)
-                            VALUES (%s, %s, NULL, NOW(), %s)
-                            ON DUPLICATE KEY UPDATE 
-                                failed_attempts = VALUES(failed_attempts),
-                                last_failed_at = VALUES(last_failed_at),
-                                last_failed_ip = VALUES(last_failed_ip)
-                        """, (username, new_acc_fails, ip_address))
+                            UPDATE dashboard_account_lockouts
+                            SET locked_until = DATE_ADD(NOW(), INTERVAL %s MINUTE)
+                            WHERE username = %s
+                        """, (lock_minutes, username))
 
-                # 2. Cập nhật cho IP ip_address
                 new_ip_fails = 1
                 if ip_address:
-                    cursor.execute("SELECT failed_attempts FROM dashboard_ip_lockouts WHERE ip_address = %s", (ip_address,))
+                    cursor.execute("""
+                        INSERT INTO dashboard_ip_lockouts (ip_address, failed_attempts, blocked_until, last_attempt_at, last_target_user)
+                        VALUES (%s, 1, NULL, NOW(), %s)
+                        ON DUPLICATE KEY UPDATE
+                            failed_attempts = failed_attempts + 1,
+                            last_attempt_at = NOW(),
+                            last_target_user = VALUES(last_target_user)
+                    """, (ip_address, username))
+                    cursor.execute(
+                        "SELECT failed_attempts FROM dashboard_ip_lockouts WHERE ip_address = %s FOR UPDATE",
+                        (ip_address,)
+                    )
                     row_ip = cursor.fetchone()
-                    if row_ip:
-                        new_ip_fails = (row_ip['failed_attempts'] or 0) + 1
-                    
+                    new_ip_fails = row_ip['failed_attempts'] if row_ip else 1
                     if new_ip_fails >= max_attempts or new_acc_fails >= max_attempts:
                         cursor.execute("""
-                            INSERT INTO dashboard_ip_lockouts (ip_address, failed_attempts, blocked_until, last_attempt_at, last_target_user)
-                            VALUES (%s, %s, DATE_ADD(NOW(), INTERVAL %s MINUTE), NOW(), %s)
-                            ON DUPLICATE KEY UPDATE 
-                                failed_attempts = VALUES(failed_attempts),
-                                blocked_until = VALUES(blocked_until),
-                                last_attempt_at = VALUES(last_attempt_at),
-                                last_target_user = VALUES(last_target_user)
-                        """, (ip_address, new_ip_fails, lock_minutes, username))
-                    else:
-                        cursor.execute("""
-                            INSERT INTO dashboard_ip_lockouts (ip_address, failed_attempts, blocked_until, last_attempt_at, last_target_user)
-                            VALUES (%s, %s, NULL, NOW(), %s)
-                            ON DUPLICATE KEY UPDATE 
-                                failed_attempts = VALUES(failed_attempts),
-                                last_attempt_at = VALUES(last_attempt_at),
-                                last_target_user = VALUES(last_target_user)
-                        """, (ip_address, new_ip_fails, username))
+                            UPDATE dashboard_ip_lockouts
+                            SET blocked_until = DATE_ADD(NOW(), INTERVAL %s MINUTE)
+                            WHERE ip_address = %s
+                        """, (lock_minutes, ip_address))
 
+                conn.commit()
                 effective_fails = max(new_acc_fails, new_ip_fails)
                 is_locked = (effective_fails >= max_attempts)
                 return {
@@ -711,6 +787,12 @@ class DBManager:
                     'remaining_attempts': max(0, max_attempts - effective_fails),
                     'lock_minutes': lock_minutes
                 }
+        except Exception:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            raise
         finally:
             conn.close()
 
@@ -787,18 +869,37 @@ class DBManager:
 
     @staticmethod
     def consume_auth_code(code: str, client_id: str):
-        conn = get_db_connection()
+        """Tiêu thụ Authorization Code nguyên tử trong transaction (FOR UPDATE + DELETE) chống race condition."""
+        if not code or not client_id:
+            return None
+        conn = get_db_connection(autocommit=False)
         try:
             with conn.cursor() as cursor:
+                cursor.execute("DELETE FROM sso_auth_codes WHERE expires_at <= NOW()")
                 cursor.execute("""
-                    SELECT * FROM sso_auth_codes 
+                    SELECT * FROM sso_auth_codes
                     WHERE code = %s AND client_id = %s AND expires_at > NOW()
+                    FOR UPDATE
                 """, (code, client_id))
                 record = cursor.fetchone()
-                if record:
-                    cursor.execute("DELETE FROM sso_auth_codes WHERE code = %s", (code,))
-                    return record
-                return None
+                if not record:
+                    conn.commit()
+                    return None
+                cursor.execute(
+                    "DELETE FROM sso_auth_codes WHERE code = %s AND client_id = %s",
+                    (code, client_id)
+                )
+                if cursor.rowcount != 1:
+                    conn.rollback()
+                    return None
+                conn.commit()
+                return record
+        except Exception:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            raise
         finally:
             conn.close()
 
@@ -1053,6 +1154,27 @@ class DBManager:
             conn.close()
 
     @staticmethod
+    def revoke_external_sso_client_sessions(username: str, client_ids: list) -> int:
+        """Thu hồi toàn bộ bản ghi sso_client_sessions còn hoạt động của các RP ngoài cho user."""
+        if not username or not client_ids:
+            return 0
+        conn = get_db_connection()
+        try:
+            with conn.cursor() as cursor:
+                placeholders = ", ".join(["%s"] * len(client_ids))
+                cursor.execute(
+                    f"""
+                    UPDATE sso_client_sessions
+                    SET is_active = 0, revoked_at = NOW()
+                    WHERE username = %s AND client_id IN ({placeholders}) AND is_active = 1
+                    """,
+                    (username, *client_ids),
+                )
+                return cursor.rowcount
+        finally:
+            conn.close()
+
+    @staticmethod
     def cleanup_expired_sso_sessions(idle_timeout_seconds: int = None, absolute_timeout_seconds: int = None) -> int:
         """Thu hồi các phiên SSO đã quá hạn idle timeout hoặc absolute timeout."""
         idle_limit = idle_timeout_seconds if idle_timeout_seconds is not None else Config.SESSION_IDLE_TIMEOUT_SECONDS
@@ -1216,20 +1338,39 @@ class DBManager:
             conn.close()
 
     @staticmethod
-    def mark_password_reset_token_used(token_id: int) -> bool:
-        """Đánh dấu token đặt lại mật khẩu đã sử dụng xong."""
+    def consume_password_reset_token(token_id: int) -> bool:
+        """Tiêu thụ nguyên tử token đặt lại mật khẩu (chỉ đúng 1 request thắng khi gửi song song)."""
         conn = get_db_connection()
         try:
             with conn.cursor() as cursor:
                 cursor.execute("""
-                    UPDATE password_reset_tokens 
-                    SET is_used = 1, used_at = NOW() 
-                    WHERE id = %s
+                    UPDATE password_reset_tokens
+                    SET is_used = 1, used_at = NOW()
+                    WHERE id = %s AND is_used = 0 AND expires_at > NOW()
                 """, (token_id,))
-                conn.commit()
-                return True
+                return cursor.rowcount == 1
         finally:
             conn.close()
+
+    @staticmethod
+    def release_password_reset_token(token_id: int) -> bool:
+        """Hoàn trả token chưa sử dụng nếu bước cập nhật mật khẩu trên OpenLDAP lỗi kỹ thuật."""
+        conn = get_db_connection()
+        try:
+            with conn.cursor() as cursor:
+                cursor.execute("""
+                    UPDATE password_reset_tokens
+                    SET is_used = 0, used_at = NULL
+                    WHERE id = %s AND expires_at > NOW()
+                """, (token_id,))
+                return cursor.rowcount == 1
+        finally:
+            conn.close()
+
+    @staticmethod
+    def mark_password_reset_token_used(token_id: int) -> bool:
+        """Wrapper tương thích ngược: tiêu thụ token đặt lại mật khẩu nguyên tử."""
+        return DBManager.consume_password_reset_token(token_id)
 
     # ====================================================================
     # QUẢN LÝ TÀI KHOẢN QUẢN TRỊ DASHBOARD (BẢNG dashboard_users + BCRYPT)

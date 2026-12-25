@@ -2,12 +2,23 @@ import re
 import time
 import threading
 import logging
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from config import Config
 from models import DBManager, get_db_connection
 from ldap_client import LDAPClient
+from sso import dispatch_backchannel_logout
 
 _SAFE_RADIUS_USER_RE = re.compile(r'^[a-zA-Z0-9_]{3,30}$')
+_VN_TZ = timezone(timedelta(hours=7))
+
+
+def _format_vn_time(value) -> str:
+    if value is None:
+        return ''
+    if isinstance(value, datetime):
+        dt = value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
+        return dt.astimezone(_VN_TZ).strftime('%Y-%m-%d %H:%M:%S')
+    return str(value)
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s [%(levelname)s] %(message)s')
 
@@ -78,8 +89,16 @@ class ActiveDefenseDetector:
                         # 1. Move to quarantine group in LDAP
                         self.ldap_client.quarantine_user(username)
                         
-                        # 2. Thu hồi toàn bộ phiên SSO đang hoạt động của user (Instant SLO)
+                        # 2. Thu hồi toàn bộ phiên SSO đang hoạt động của user (Instant SLO + Back-Channel Logout)
                         DBManager.terminate_sso_single_logout(username=username)
+                        try:
+                            u_info = self.ldap_client.get_user_info(username)
+                            u_email = u_info.get('mail') if u_info else f"{username}@ptit.edu.vn"
+                            issuer = (Config.OIDC_ISSUER or Config.PUBLIC_BASE_URL or 'https://localhost').rstrip('/')
+                            dispatch_backchannel_logout(username=username, email=u_email, issuer=issuer)
+                            DBManager.revoke_external_sso_client_sessions(username, ['toolnest', 'room_rental'])
+                        except Exception as bcl_err:
+                            logging.warning(f"[ACTIVE DEFENSE] Back-channel logout lỗi cho '{username}': {bcl_err}")
 
                         # 3. Ghi nhận sự kiện cách ly vào quarantine_events (Append-Only)
                         DBManager.record_quarantine_event(
@@ -105,7 +124,7 @@ class ActiveDefenseDetector:
                         alert_msg = {
                             'username': username,
                             'failed_count': count,
-                            'time': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
+                            'time': datetime.now(_VN_TZ).strftime('%Y-%m-%d %H:%M:%S'),
                             'action': 'Đã tự động cô lập vào nhóm quarantine (VLAN 99) & thu hồi phiên SSO'
                         }
                         self.recent_alerts.insert(0, alert_msg)
@@ -124,7 +143,7 @@ class ActiveDefenseDetector:
                             self.recent_alerts.insert(0, {
                                 'username': username,
                                 'failed_count': count,
-                                'time': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
+                                'time': datetime.now(_VN_TZ).strftime('%Y-%m-%d %H:%M:%S'),
                                 'action': 'Đang bị tấn công liên tục & đã bị giam giữ tại VLAN 99'
                             })
         except Exception as ex:
@@ -170,7 +189,7 @@ class ActiveDefenseDetector:
                     attacks.append({
                         'username': u,
                         'failed_count': r['failed_count'],
-                        'last_attempt': str(r['last_attempt']) if r['last_attempt'] else '',
+                        'last_attempt': _format_vn_time(r['last_attempt']),
                         'threshold': Config.BRUTEFORCE_THRESHOLD,
                         'is_quarantined': is_quarantined,
                         'group': grp or 'Chưa gán'

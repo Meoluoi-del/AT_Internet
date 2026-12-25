@@ -25,7 +25,8 @@ from mfa import generate_secret, get_totp_code, verify_totp, verify_totp_detaile
 from sso import (
     create_jwt, verify_jwt, get_jwks,
     create_access_token, create_id_token,
-    verify_pkce, hash_client_secret, verify_client_secret
+    verify_pkce, hash_client_secret, verify_client_secret,
+    dispatch_backchannel_logout
 )
 from mailer import send_password_reset_email, is_smtp_configured
 import hmac
@@ -353,7 +354,7 @@ class SecureCookieSessionInterface(SessionInterface):
                     restored['role'] = dash_user['role']
                     restored['display_name'] = dash_user['display_name']
                     restored['group'] = dash_user['group_name']
-                    restored['vlan'] = str(dash_user['vlan_id'])
+                    restored['vlan'] = str(DBManager.get_group_vlan(dash_user['group_name'], int(dash_user['vlan_id'])))
                     restored['email'] = dash_user['email']
                 else:
                     restored['role'] = 'user'
@@ -364,12 +365,12 @@ class SecureCookieSessionInterface(SessionInterface):
                     if u_info:
                         restored['display_name'] = u_info.get('cn') or u
                         restored['group'] = u_info.get('group', 'sinhvien')
-                        restored['vlan'] = u_info.get('vlan', '20')
+                        restored['vlan'] = str(DBManager.get_group_vlan(restored['group'], int(u_info.get('vlan', '20'))))
                         restored['email'] = u_info.get('mail', f"{u}@ptit.edu.vn")
                     else:
                         restored['display_name'] = u
                         restored['group'] = 'sinhvien'
-                        restored['vlan'] = '20'
+                        restored['vlan'] = str(DBManager.get_group_vlan('sinhvien', 20))
                         restored['email'] = f"{u}@ptit.edu.vn"
                 now = time.time()
                 age_sec = master_rec.get('age_seconds') or 0
@@ -817,7 +818,8 @@ def inject_global_data():
         'current_role': session.get('role', ''),
         'active_alerts': detector_instance.recent_alerts,
         'csrf_token': get_csrf_token,
-        'current_lang': get_ui_lang()
+        'current_lang': get_ui_lang(),
+        'vlan_map': DBManager.get_group_vlan_map()
     }
 
 # ==========================================================
@@ -904,7 +906,7 @@ def register():
         # 8. Tạo tài khoản trên OpenLDAP & ghi log kiểm toán
         try:
             sn = cn.split()[-1] if cn.split() else 'User'
-            vlan_id = '20' if group == 'sinhvien' else '30'
+            vlan_id = str(DBManager.get_group_vlan(group, 20 if group == 'sinhvien' else 30))
             desc = f"Tự đăng ký trực tuyến - Nhóm {group} (VLAN {vlan_id})"
             ldap_client.create_user(uid=uid, cn=cn, sn=sn, mail=mail, password=password, group_name=group, desc=desc)
 
@@ -1145,19 +1147,24 @@ def reset_password():
             flash(err_msg, 'danger')
             return render_template('reset_password.html', token=raw_token, username=username, email=email)
 
-        # 3. Cập nhật mật khẩu mới trên OpenLDAP (mã hóa Salted SSHA)
+        # 3. Tiêu thụ Token nguyên tử TRƯỚC khi đổi mật khẩu (chống Race Condition / Replay Attack)
+        if not DBManager.consume_password_reset_token(token_id):
+            flash('Liên kết khôi phục này đã được sử dụng hoặc đã hết hạn (Anti-Replay Protection). Vui lòng gửi yêu cầu mới.', 'warning')
+            return redirect(url_for('forgot_password'))
+
+        # 4. Cập nhật mật khẩu mới trên OpenLDAP (mã hóa Salted SSHA)
         success = ldap_client.reset_user_password(username, new_password)
         if not success:
+            DBManager.release_password_reset_token(token_id)
             flash('Không thể cập nhật mật khẩu mới trên OpenLDAP. Vui lòng liên hệ Quản trị viên.', 'danger')
             return render_template('reset_password.html', token=raw_token, username=username, email=email)
 
-        # 4. Đánh dấu Token đã sử dụng xong (ngăn chặn tấn công dùng lại - Replay Attack)
-        DBManager.mark_password_reset_token_used(token_id)
         _remove_from_outbox(reset_token=raw_token, username=username)
 
         # 5. Thu hồi toàn bộ phiên SSO & ứng dụng vệ tinh đang hoạt động của user này
         revoked_count = DBManager.terminate_sso_single_logout(username=username, revoke_all=True)
         app.session_interface.evict_user_sessions(username)
+        _notify_external_rps_logout(username=username, email=email)
 
         # 6. Ghi nhận sự kiện đổi mật khẩu thành công vào Audit Log
         DBManager.add_audit_log(
@@ -1278,7 +1285,7 @@ def login():
                 user_role = verified_user['role']
                 user_display_name = verified_user['display_name']
                 user_group = verified_user['group_name']
-                user_vlan = str(verified_user['vlan_id'])
+                user_vlan = str(DBManager.get_group_vlan(user_group, int(verified_user['vlan_id'])))
                 user_email = verified_user['email']
         elif is_ldap_user:
             if ldap_client.authenticate(username, password):
@@ -1287,7 +1294,7 @@ def login():
                 if ldap_info:
                     user_display_name = ldap_info.get('cn') or username
                     user_group = ldap_info.get('group', 'sinhvien')
-                    user_vlan = ldap_info.get('vlan', '20')
+                    user_vlan = str(DBManager.get_group_vlan(user_group, int(ldap_info.get('vlan', '20'))))
                     user_email = ldap_info.get('mail', f"{username}@ptit.edu.vn")
             else:
                 # Cân bằng thời gian phản hồi với nhánh bcrypt của tài khoản quản trị
@@ -1452,11 +1459,23 @@ def mfa_verify():
             return render_template('mfa_verify.html', username=username, lock_info=lock_info)
 
         elif is_valid:
+            # Chiếm time-step OTP nguyên tử TRƯỚC khi cấp phiên (chống replay song song)
+            if not DBManager.claim_mfa_step(username, matched_step):
+                DBManager.add_audit_log(
+                    actor=username,
+                    action="MFA_REPLAY_ATTEMPT",
+                    target="SYSTEM",
+                    old_val="Phát hiện dùng lại mã OTP trong cùng chu kỳ 30 giây (concurrent)",
+                    ip=request.remote_addr
+                )
+                flash('Mã xác thực này đã được sử dụng trước đó! Vui lòng đợi mã mới (chu kỳ 30 giây tiếp theo) trên ứng dụng Authenticator.', 'warning')
+                return render_template('mfa_verify.html', username=username, lock_info=lock_info)
+
             # Xác thực 2 lớp thành công!
             role = session.get('mfa_role', 'user')
             display_name = session.get('mfa_name', username)
             group = session.get('mfa_group', 'sinhvien')
-            vlan = session.get('mfa_vlan', '20')
+            vlan = str(DBManager.get_group_vlan(group, int(session.get('mfa_vlan', '20'))))
             email = session.get('mfa_email', f"{username}@ptit.edu.vn")
             next_url = session.get('mfa_next')
 
@@ -1476,8 +1495,6 @@ def mfa_verify():
             # Ghi nhận Master Session cho SSO & Single Logout (SLO)
             DBManager.record_sso_master_session(session.sid, username, request.remote_addr, request.user_agent.string)
             
-            # Ghi nhận thành công: reset số lần sai, xóa khóa, lưu bước thời gian vừa dùng
-            DBManager.record_mfa_success(username, matched_step)
             DBManager.add_audit_log(
                 actor=username,
                 action="MFA_LOGIN_SUCCESS",
@@ -1615,6 +1632,16 @@ def mfa_setup():
                 flash('Mã xác thực này đã được sử dụng trước đó! Vui lòng đợi mã OTP mới (chu kỳ 30 giây tiếp theo) để tắt MFA.', 'warning')
                 return redirect(url_for('mfa_setup'))
             if is_valid:
+                if not DBManager.claim_mfa_step(username, matched_step):
+                    DBManager.add_audit_log(
+                        actor=username,
+                        action="MFA_REPLAY_ATTEMPT",
+                        target=username,
+                        old_val="Phát hiện dùng lại mã OTP khi tắt MFA (concurrent)",
+                        ip=request.remote_addr
+                    )
+                    flash('Mã xác thực này đã được sử dụng trước đó! Vui lòng đợi mã OTP mới (chu kỳ 30 giây tiếp theo) để tắt MFA.', 'warning')
+                    return redirect(url_for('mfa_setup'))
                 DBManager.disable_user_mfa(username)
                 DBManager.add_audit_log(
                     actor=username,
@@ -1693,23 +1720,21 @@ def sso_portal():
     if current_role == 'user':
         clients = [c for c in clients if c['client_id'] != 'nac_admin']
     
-    user_vlan = "99"
+    vlan_map = DBManager.get_group_vlan_map()
+    user_vlan = str(vlan_map.get('quarantine', 99))
     user_group = "Chưa gán"
     if is_authenticated and current_username:
         try:
             group = ldap_client.get_user_group(current_username)
             if group:
                 user_group = group
-                if group == 'quantri': user_vlan = '10'
-                elif group == 'sinhvien': user_vlan = '20'
-                elif group == 'giangvien': user_vlan = '30'
-                elif group == 'quarantine': user_vlan = '99'
+                user_vlan = str(vlan_map.get(group, vlan_map.get('quarantine', 99)))
             elif current_role == 'admin':
                 user_group = 'quantri'
-                user_vlan = '10'
+                user_vlan = str(vlan_map.get('quantri', 10))
             elif current_role == 'auditor':
                 user_group = 'giangvien'
-                user_vlan = '30'
+                user_vlan = str(vlan_map.get('giangvien', 30))
         except Exception:
             pass
 
@@ -1746,6 +1771,8 @@ def oidc_discovery():
         "userinfo_endpoint": f"{base_url}/oauth/userinfo",
         "jwks_uri": f"{base_url}/oauth/jwks",
         "end_session_endpoint": f"{base_url}/oauth/logout",
+        "backchannel_logout_supported": True,
+        "backchannel_logout_session_supported": False,
         "response_types_supported": ["code", "token", "id_token"],
         "subject_types_supported": ["public"],
         "id_token_signing_alg_values_supported": ["RS256"],
@@ -1874,8 +1901,7 @@ def oauth_token():
             "error_description": "User account is in quarantine (VLAN 99). Token issuance denied."
         }), 403
 
-    vlan_map = {'quantri': 10, 'sinhvien': 20, 'giangvien': 30, 'quarantine': 99}
-    vlan = vlan_map.get(group, 99)
+    vlan = DBManager.get_group_vlan(group, 99)
 
     u_info = ldap_client.get_user_info(username)
     dash_user = None if u_info else DBManager.get_dashboard_user(username)
@@ -1955,8 +1981,7 @@ def oauth_userinfo():
         
         username = claims.get('sub')
         group = resolve_user_group(username)
-        vlan_map = {'quantri': 10, 'sinhvien': 20, 'giangvien': 30, 'quarantine': 99}
-        vlan = vlan_map.get(group, 99)
+        vlan = DBManager.get_group_vlan(group, 99)
 
         return jsonify({
             "sub": username,
@@ -1993,8 +2018,7 @@ def get_or_create_app_session(client_id: str):
 
     # 2. Kiểm tra nếu tài khoản đang bị cách ly trong LDAP (VLAN 99)
     group = resolve_user_group(username)
-    vlan_map = {'quantri': 10, 'sinhvien': 20, 'giangvien': 30, 'quarantine': 99}
-    vlan = vlan_map.get(group, 99)
+    vlan = DBManager.get_group_vlan(group, 99)
 
     if group == 'quarantine' or vlan == 99:
         session.pop(f'app_{client_id}_active', None)
@@ -2121,9 +2145,49 @@ def app_webmail():
 # ====================================================================
 # SINGLE LOGOUT (SLO) & SESSION REVOCATION ENDPOINTS
 # ====================================================================
+def _resolve_user_email_for_logout(username: str, fallback_email: str = None) -> str:
+    """Tìm email thực của tài khoản (LDAP hoặc dashboard_users) để gửi kèm Back-Channel Logout Token."""
+    if fallback_email:
+        return fallback_email
+    if not username or username == 'UNKNOWN':
+        return ''
+    try:
+        u_info = ldap_client.get_user_info(username)
+        if u_info and u_info.get('mail'):
+            return u_info['mail']
+    except Exception:
+        pass
+    try:
+        dash_u = DBManager.get_dashboard_user(username, include_inactive=True)
+        if dash_u and dash_u.get('email'):
+            return dash_u['email']
+    except Exception:
+        pass
+    return f"{username}@ptit.edu.vn"
+
+
+def _notify_external_rps_logout(username: str, email: str = None) -> tuple:
+    """Gửi OIDC Back-Channel Logout tới ToolNest & Chợ Khá và đánh dấu thu hồi trên sso_client_sessions."""
+    if not username or username == 'UNKNOWN':
+        return {}, 0
+    resolved_email = _resolve_user_email_for_logout(username, fallback_email=email)
+    issuer = get_oidc_issuer()
+    bcl_results = dispatch_backchannel_logout(
+        username=username,
+        email=resolved_email,
+        issuer=issuer,
+    )
+    ext_revoked = DBManager.revoke_external_sso_client_sessions(
+        username,
+        list(bcl_results.keys()) or ['toolnest', 'room_rental'],
+    )
+    return bcl_results, ext_revoked
+
+
 def _perform_logout_cleanup(revoke_all: bool = False):
-    """Thu hồi phiên trong DB và xóa khỏi RAM + Cookie HttpOnly."""
+    """Thu hồi phiên trong DB, xóa khỏi RAM + Cookie HttpOnly và gửi OIDC Back-Channel Logout tới RP ngoài."""
     username = session.get('username')
+    user_email = session.get('email')
     current_sid = getattr(session, 'sid', None) if session.get('logged_in') else request.cookies.get(Config.SESSION_COOKIE_NAME)
     if revoke_all and username:
         revoked_count = DBManager.terminate_sso_single_logout(username=username, revoke_all=True)
@@ -2136,6 +2200,10 @@ def _perform_logout_cleanup(revoke_all: bool = False):
         app.session_interface.evict_user_sessions(username)
     else:
         revoked_count = 0
+
+    if username:
+        _, ext_revoked = _notify_external_rps_logout(username=username, email=user_email)
+        revoked_count += ext_revoked
 
     _invalidate_current_session()
     return username or 'UNKNOWN', revoked_count
@@ -2263,12 +2331,17 @@ def index():
 @login_required
 @staff_required
 def users_list():
+    policies = DBManager.get_policies()
+    policy_vlan_map = {
+        p['group_name']: str(p['vlan_id'])
+        for p in policies
+        if p.get('group_name') and p.get('vlan_id') is not None
+    }
     try:
-        users = ldap_client.get_all_users()
+        users = ldap_client.get_all_users(vlan_map=policy_vlan_map)
     except Exception as e:
         users = []
         flash(f'Lỗi kết nối LDAP: {e}', 'danger')
-    policies = DBManager.get_policies()
     initial_filter = request.args.get('filter', '').strip()
     search_query = request.args.get('search', '').strip()
     quarantined_count = sum(1 for u in users if u.get('group') == 'quarantine' or u.get('status') == 'quarantined')
@@ -2354,9 +2427,11 @@ def user_delete(uid):
         flash('Tên đăng nhập (UID) không hợp lệ.', 'danger')
         return redirect(url_for('users_list'))
     try:
+        user_email = _resolve_user_email_for_logout(uid)
         ldap_client.delete_user(uid)
         revoked_count = DBManager.terminate_sso_single_logout(username=uid, revoke_all=True)
         app.session_interface.evict_user_sessions(uid)
+        _notify_external_rps_logout(username=uid, email=user_email)
         DBManager.add_audit_log(
             actor=session.get('username'),
             action="DELETE_USER",
@@ -2380,9 +2455,10 @@ def user_quarantine(uid):
         old_group = ldap_client.get_user_group(uid)
         ldap_client.quarantine_user(uid)
         
-        # 1. Thu hồi tức thì toàn bộ phiên SSO Master và các phiên Client của user (Instant SLO)
+        # 1. Thu hồi tức thì toàn bộ phiên SSO Master và các phiên Client của user (Instant SLO + Back-Channel Logout)
         revoked_count = DBManager.terminate_sso_single_logout(username=uid, revoke_all=True)
         app.session_interface.evict_user_sessions(uid)
+        _notify_external_rps_logout(username=uid)
 
         # Ghi nhận sự kiện cách ly vào bảng quarantine_events (Append-only)
         DBManager.record_quarantine_event(

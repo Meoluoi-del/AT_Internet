@@ -34,7 +34,7 @@
         <div>
             <p class="stat-label">Phân đoạn VLAN</p>
             <p class="stat-value">{{ stats.active_policies }}</p>
-            <span class="stat-meta">VLAN 10, 20, 30, 99</span>
+            <span class="stat-meta">VLAN {{ vlan_map.quantri }}, {{ vlan_map.sinhvien }}, {{ vlan_map.giangvien }}, {{ vlan_map.quarantine }}</span>
         </div>
         <span class="stat-icon"><svg class="icon" aria-hidden="true"><use href="#i-server"/></svg></span>
     </div>
@@ -77,7 +77,7 @@
         <table class="table">
             <thead>
                 <tr>
-                    <th>Thời gian</th>
+                    <th>Thời điểm (UTC+7)</th>
                     <th>Tài khoản</th>
                     <th>Kết quả xác thực</th>
                     <th>Ghi chú</th>
@@ -87,7 +87,7 @@
                 {% if recent_logs %}
                     {% for log in recent_logs %}
                     <tr>
-                        <td class="mono muted">{{ log.authdate }}</td>
+                        <td class="mono muted" title="UTC (DB): {{ log.authdate }}">{{ log.authdate | format_vn_time }}</td>
                         <td class="mono"><strong>{{ log.username }}</strong></td>
                         <td>
                             {% if log.reply == 'Access-Accept' %}

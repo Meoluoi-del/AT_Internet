@@ -12,6 +12,25 @@ from config import Config
 
 UID_PATTERN = re.compile(r'^[a-z0-9_]{3,30}$')
 ALLOWED_LDAP_GROUPS = {'sinhvien', 'giangvien', 'quantri', 'quarantine'}
+_DEFAULT_VLAN_STR_MAP = {'quantri': '10', 'sinhvien': '20', 'giangvien': '30', 'quarantine': '99'}
+
+
+def _get_dynamic_vlan_str_map(vlan_map=None) -> dict:
+    """Đọc bảng ánh xạ group -> VLAN (str) từ DB policy_matrix, fallback về mặc định nếu không kết nối được DB."""
+    resolved = dict(_DEFAULT_VLAN_STR_MAP)
+    if isinstance(vlan_map, dict):
+        for k, v in vlan_map.items():
+            if k and v is not None:
+                resolved[str(k)] = str(v)
+        return resolved
+    try:
+        from models import DBManager
+        for k, v in DBManager.get_group_vlan_map().items():
+            if k and v is not None:
+                resolved[str(k)] = str(v)
+    except Exception:
+        pass
+    return resolved
 
 
 def _is_valid_ldap_str(value, max_len: int = 128, allow_empty: bool = False) -> bool:
@@ -79,8 +98,9 @@ class LDAPClient:
             raise ValueError("Invalid LDAP group name")
         return f"cn={escape_rdn(group_name)},{self.groups_dn}"
 
-    def get_all_users(self):
+    def get_all_users(self, vlan_map=None):
         """Retrieve all users with their group memberships and VLAN status."""
+        resolved_vlan_map = _get_dynamic_vlan_str_map(vlan_map)
         conn = self._get_connection()
         try:
             # 1. Search all users
@@ -128,14 +148,9 @@ class LDAPClient:
                         uid = rdns[0][1]
                         if uid in users_map:
                             users_map[uid]['group'] = g_name
-                            if g_name == 'quantri':
-                                users_map[uid]['vlan'] = '10'
-                            elif g_name == 'sinhvien':
-                                users_map[uid]['vlan'] = '20'
-                            elif g_name == 'giangvien':
-                                users_map[uid]['vlan'] = '30'
-                            elif g_name == 'quarantine':
-                                users_map[uid]['vlan'] = '99'
+                            if g_name in resolved_vlan_map:
+                                users_map[uid]['vlan'] = resolved_vlan_map[g_name]
+                            if g_name == 'quarantine':
                                 users_map[uid]['status'] = 'quarantined'
                                     
             return list(users_map.values())
@@ -181,10 +196,11 @@ class LDAPClient:
         except Exception:
             return False
 
-    def get_user_info(self, uid: str) -> dict:
+    def get_user_info(self, uid: str, vlan_map=None) -> dict:
         """Lấy thông tin hồ sơ chi tiết của người dùng từ OpenLDAP (trả về uid canonical từ LDAP)."""
         if not _is_valid_ldap_str(uid, max_len=64):
             return None
+        resolved_vlan_map = _get_dynamic_vlan_str_map(vlan_map)
         conn = self._get_connection()
         try:
             conn.search(
@@ -199,13 +215,13 @@ class LDAPClient:
             canonical_uid = str(entry.uid)
             entry_dn = str(entry.entry_dn or '')
             group = self.get_user_group(canonical_uid, user_dn=entry_dn) or 'sinhvien'
-            vlan_map = {'quantri': '10', 'sinhvien': '20', 'giangvien': '30', 'quarantine': '99'}
+            default_sv_vlan = resolved_vlan_map.get('sinhvien', '20')
             return {
                 'uid': canonical_uid,
                 'cn': str(entry.cn) if entry.cn else canonical_uid,
                 'mail': str(entry.mail) if entry.mail else f"{canonical_uid}@ptit.edu.vn",
                 'group': group,
-                'vlan': vlan_map.get(group, '20'),
+                'vlan': resolved_vlan_map.get(group, default_sv_vlan),
                 'status': 'quarantined' if group == 'quarantine' else 'active'
             }
         finally:

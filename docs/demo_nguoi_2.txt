@@ -1,0 +1,131 @@
+================================================================================
+KỊCH BẢN DEMO GIAO DIỆN - NGƯỜI 2 (PHẦN 2 / 3)
+Chủ đề   : Tự đăng ký, RBAC người dùng cuối, MFA 2FA (TOTP), SSO & Single Logout
+Thời lượng: 3 phút 30 giây (Mốc giờ: 3:15 - 6:45)
+Vai trò  : Người dùng cuối / Sinh viên (sv_demo01)
+================================================================================
+
+[0. CHUẨN BỊ TRƯỚC KHI LÊN TRÌNH BÀY]
+--------------------------------------------------------------------------------
+- Mở sẵn Cửa sổ trình duyệt 2 (Cửa sổ Ẩn danh / Incognito) tại:
+  https://localhost/login
+  (dùng riêng cửa sổ Ẩn danh để không đụng phiên với admin/auditor ở Cửa sổ 1).
+- Mở sẵn ứng dụng Google Authenticator hoặc Microsoft Authenticator trên điện
+  thoại, bật sẵn chế độ quét mã QR.
+- Kiểm tra giờ trên điện thoại đang đặt tự động theo mạng (để mã TOTP 30s khớp).
+- Lưu ý: nếu trước buổi bảo vệ đã test tạo sv_demo01 rồi thì xóa đi hoặc dùng tên
+  mới như sv_demo02 để tránh báo trùng username.
+
+
+================================================================================
+[BƯỚC 2.1] 3:15 - 4:10 | TỰ ĐĂNG KÝ TÀI KHOẢN & KIỂM SOÁT QUYỀN USER LDAP
+================================================================================
+* Thao tác trên giao diện (Cửa sổ 2 - Ẩn danh):
+  1. Tại https://localhost/login -> bấm liên kết "Tự đăng ký ngay" (/register).
+  2. Nhập thử mật khẩu yếu "123456" vào ô Mật khẩu (dừng 2-3 giây) để hội đồng
+     nhìn bảng 4 tiêu chí mật khẩu mạnh báo "Chưa đạt chuẩn".
+  3. Điền đầy đủ thông tin hợp lệ:
+     - Tên đăng nhập (UID) : sv_demo01
+     - Họ và tên đầy đủ    : Tran Minh Demo
+     - Hòm thư điện tử     : sv_demo01@ptit.edu.vn
+     - Phân loại tài khoản : Sinh viên - VLAN 20 (Học tập)
+     - Mật khẩu            : Ptit@2026Strong!
+     - Xác nhận mật khẩu   : Ptit@2026Strong!
+     (Quan sát nhãn xanh "Đạt chuẩn an toàn (100%)" và "khớp hoàn toàn").
+  4. Bấm "Tạo Tài Khoản & Tham Gia Hệ Thống".
+  5. Về trang /login -> đăng nhập bằng sv_demo01 / Ptit@2026Strong!.
+  6. Sau khi vào Cổng SSO, gõ thẳng lên thanh địa chỉ: https://localhost/users
+     rồi bấm Enter.
+
+* Kết quả kỳ vọng:
+  - Đăng ký thành công, tài khoản tự đồng bộ vào OpenLDAP nhóm sinhvien.
+  - Đăng nhập tự động chuyển thẳng vào "Cổng SSO Launchpad" (/sso/portal), hiện
+    nhãn "Nhóm: sinhvien (VLAN 20)" và ẩn hoàn toàn menu quản trị.
+  - Khi gõ thẳng /users -> bị hệ thống chặn và đẩy ngược về /sso/portal kèm thông
+    báo từ chối quyền truy cập.
+
+* Lời thuyết trình gợi ý:
+  "Tiếp nối phần của bạn [Người 1], em xin đóng vai một sinh viên mới tham gia hệ
+  thống. Tại trang Tự đăng ký, hệ thống kiểm tra trực quan chính sách mật khẩu mạnh
+  tối thiểu 12 ký tự và tự động chặn các tên dành riêng hay ký tự HTML chống XSS.
+  Khi đăng nhập bằng tài khoản sinh viên vừa tạo, hệ thống đưa thẳng vào Cổng SSO
+  Launchpad với VLAN 20; nếu sinh viên cố gõ thẳng đường dẫn quản trị như /users
+  thì lập tức bị chặn và đẩy về cổng SSO."
+
+
+================================================================================
+[BƯỚC 2.2] 4:10 - 5:30 | XÁC THỰC ĐA NHÂN TỐ (MFA / 2FA TOTP RFC 6238)
+================================================================================
+* Thao tác trên giao diện (Cửa sổ 2 - đang đăng nhập sv_demo01):
+  1. Bấm menu bên trái: "Cài đặt 2FA / MFA" (/mfa/setup).
+  2. Dùng điện thoại mở Authenticator quét mã QR trên màn hình.
+  3. Nhập mã OTP 6 chữ số từ điện thoại vào ô "Mã xác thực 6 chữ số" -> bấm
+     "Kích hoạt Bảo vệ MFA Ngay".
+  4. Chỉ nhanh lên màn hình: mã QR và Secret Key đã biến mất hoàn toàn, trạng thái
+     đổi sang "MFA Đang Bật (Bảo vệ Hoạt động)".
+  5. Bấm nút đăng xuất ở góc dưới thanh bên trái.
+  6. Đăng nhập lại sv_demo01 / Ptit@2026Strong!.
+  7. Màn hình chuyển sang Bước 2 (/mfa/verify):
+     - Nhập thử 1 mã sai (ví dụ: 000000) -> bấm xác nhận để hiện cảnh báo còn
+       2 lần thử trước khi bị khóa 10 phút.
+     - Đợi/xem mã OTP 6 số đúng trên điện thoại (lưu ý: nếu vẫn trong cùng chu kỳ
+       30s với mã vừa dùng lúc kích hoạt thì chờ 1 chút sang mã mới để không chạm
+       Anti-Replay) -> nhập mã đúng -> đăng nhập thành công vào lại Cổng SSO.
+
+* Kết quả kỳ vọng:
+  - Sau khi kích hoạt, Secret Key được mã hóa Fernet (enc:v1:) trong DB và ẩn
+    vĩnh viễn trên UI.
+  - Đăng nhập yêu cầu đủ 2 bước (Mật khẩu + OTP 6 số).
+  - Nhập sai OTP có đếm ngược khóa 10 phút sau 3 lần sai; mã đã dùng không thể
+    tái sử dụng trong cùng chu kỳ 30 giây (Anti-Replay).
+
+* Lời thuyết trình gợi ý:
+  "Để tăng cường bảo vệ tài khoản, người dùng có thể tự bật xác thực 2 lớp MFA theo
+  chuẩn TOTP RFC 6238. Ngay sau khi quét QR và kích hoạt, khóa bí mật được mã hóa
+  Fernet trong cơ sở dữ liệu và ẩn hoàn toàn khỏi giao diện. Ở lần đăng nhập lại,
+  sau bước mật khẩu hệ thống yêu cầu mã OTP 6 số; nếu nhập sai quá 3 lần sẽ khóa
+  MFA 10 phút, đồng thời hệ thống chống dùng lại mã cũ trong cùng chu kỳ 30 giây."
+
+
+================================================================================
+[BƯỚC 2.3] 5:30 - 6:45 | HỆ SINH THÁI SSO 1-CHẠM & SINGLE LOGOUT (SLO)
+================================================================================
+* Thao tác trên giao diện (Cửa sổ 2 - đang ở /sso/portal):
+  1. Chỉ nhanh nút "OpenID Discovery (.json)" ở góc trên bên phải (có thể mở hoặc
+     chỉ trực tiếp không cần giải thích dài dòng).
+  2. Lần lượt bấm nút "Truy cập Website" trên 3 thẻ ứng dụng để mở sang 3 tab mới:
+     - QLĐT / LMS (/apps/qldt)
+     - Thư viện Số E-Library (/apps/elibrary)
+     - Webmail PTIT (/apps/webmail)
+     (Click lướt nhanh qua từng tab để hội đồng thấy đăng nhập 1-chạm thành công).
+  3. Quay lại tab "Cổng SSO Launchpad", bấm F5 (tải lại trang).
+     -> Chỉ vào hộp "Phiên SSO Đang Hoạt Động (3 ứng dụng đã kết nối)".
+  4. Bấm nút màu đỏ "Đăng xuất tập trung (SLO)" -> bấm OK xác nhận.
+  5. Click chuyển sang tab "QLĐT / LMS" và tab "Thư viện Số" -> nhấn F5.
+
+* Kết quả kỳ vọng:
+  - Cả 3 ứng dụng đều vào thẳng không cần nhập lại mật khẩu, nhận đúng danh tính
+    sv_demo01 / nhóm sinhvien / VLAN 20.
+  - Sau khi bấm SLO, tất cả các tab ứng dụng vệ tinh nhấn F5 đều lập tức bị đá về
+    trang /login kèm thông báo phiên đã bị thu hồi (chống Session Replay Attack).
+
+* Lời chuyển mic sang Người 3:
+  "Chỉ với một lần đăng nhập kèm MFA, sinh viên truy cập 1-chạm toàn bộ hệ sinh
+  thái QLĐT, Thư viện số, VPN và Webmail thông qua chuẩn OAuth 2.0 / OIDC ký RS256.
+  Quan trọng hơn, khi bấm Đăng xuất tập trung SLO, toàn bộ phiên ở các website vệ
+  tinh lập tức bị thu hồi đồng loạt, ngăn chặn tấn công chiếm lại phiên. Tiếp theo,
+  xin mời bạn [Tên Người 3] trình bày kịch bản ứng phó sự cố, phòng vệ chủ động
+  Active Defense và kiểm toán toàn vẹn nhật ký."
+
+
+================================================================================
+[LƯU Ý PHÒNG SỰ CỐ CHO NGƯỜI 2]
+--------------------------------------------------------------------------------
+- Mẹo tránh chạm Anti-Replay lúc đăng nhập lại sau khi vừa bật MFA:
+  Vì mã OTP đổi mỗi 30 giây, nếu lúc vừa bấm kích hoạt MFA xong mà đăng nhập lại
+  quá nhanh (trong vòng vài giây) và nhập ĐÚNG 6 số cũ -> hệ thống sẽ báo "Mã xác
+  thực này đã được sử dụng trước đó!". Đừng hoảng — cứ nói vui luôn với hội đồng:
+  "Đây chính là cơ chế Anti-Replay chặn dùng lại mã OTP trong cùng 30s của nhóm em!"
+  rồi chờ vài giây nhập mã 6 số mới là vào ngay.
+- Chỉ nhập sai OTP tối đa 1 lần ở Bước 2.2 (đừng nhập sai 3 lần kẻo khóa MFA 10 phút).
+================================================================================

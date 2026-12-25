@@ -78,7 +78,7 @@
                             </span>
                             <input type="radio" name="group" value="sinhvien" {% if not group or group == 'sinhvien' %}checked{% endif %}>
                         </span>
-                        <span class="choice-meta">VLAN 20 (Học tập)</span>
+                        <span class="choice-meta">VLAN {{ vlan_map.sinhvien }} (Học tập)</span>
                     </label>
 
                     <label class="choice">
@@ -89,7 +89,7 @@
                             </span>
                             <input type="radio" name="group" value="giangvien" {% if group == 'giangvien' %}checked{% endif %}>
                         </span>
-                        <span class="choice-meta">VLAN 30 (Giảng dạy)</span>
+                        <span class="choice-meta">VLAN {{ vlan_map.giangvien }} (Giảng dạy)</span>
                     </label>
                 </div>
             </div>

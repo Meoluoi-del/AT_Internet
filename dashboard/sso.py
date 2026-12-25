@@ -4,9 +4,15 @@ import json
 import base64
 import hmac
 import hashlib
+import logging
 import secrets
+from concurrent.futures import ThreadPoolExecutor
+import requests
 from cryptography.hazmat.primitives.asymmetric import rsa, padding
 from cryptography.hazmat.primitives import hashes, serialization
+
+logger = logging.getLogger(__name__)
+BACKCHANNEL_LOGOUT_EVENT = "http://schemas.openid.net/event/backchannel-logout"
 
 KEYS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'keys')
 PRIVATE_KEY_PATH = os.path.join(KEYS_DIR, 'jwt_rsa_private.pem')
@@ -249,6 +255,106 @@ def create_id_token(user_info: dict, client_id: str, nonce: str = None, access_t
     if access_token:
         payload["at_hash"] = compute_at_hash(access_token)
     return create_jwt_rs256(payload, expires_in=expires_in)
+
+
+# ====================================================================
+# OIDC BACK-CHANNEL LOGOUT 1.0 (GỬI LOGOUT TOKEN RS256 TỚI CÁC RP NGOÀI)
+# ====================================================================
+def create_logout_token(
+    username: str,
+    client_id: str,
+    email: str = None,
+    issuer: str = "https://localhost",
+    expires_in: int = 60,
+) -> str:
+    """Tạo OIDC Back-Channel Logout Token ký RS256 chuẩn OpenID Connect Back-Channel Logout 1.0."""
+    now = int(time.time())
+    payload = {
+        "iss": (issuer or "https://localhost").rstrip("/"),
+        "sub": username,
+        "aud": client_id,
+        "iat": now,
+        "exp": now + expires_in,
+        "jti": secrets.token_hex(16),
+        "events": {BACKCHANNEL_LOGOUT_EVENT: {}},
+    }
+    if email:
+        payload["email"] = email
+    return create_jwt_rs256(payload, expires_in=expires_in)
+
+
+def get_backchannel_logout_targets() -> list:
+    """Danh sách (client_id, backchannel_logout_uri) của các RP độc lập liên kết SSO."""
+    candidates = [
+        (
+            "toolnest",
+            os.getenv(
+                "SSO_APP_TOOLNEST_LOGOUT_URL",
+                "http://toolnest-server:5000/api/auth/sso/backchannel-logout",
+            ).strip(),
+        ),
+        (
+            "room_rental",
+            os.getenv(
+                "SSO_APP_ROOMRENTAL_LOGOUT_URL",
+                "http://roomrental-backend:8080/api/auth/sso/backchannel-logout",
+            ).strip(),
+        ),
+    ]
+    return [(cid, url) for cid, url in candidates if url]
+
+
+def dispatch_backchannel_logout(
+    username: str,
+    email: str = None,
+    issuer: str = "https://localhost",
+    timeout: float = 3.0,
+) -> dict:
+    """
+    Gửi song song OIDC Back-Channel Logout Token (POST form logout_token=...) tới các ứng dụng ngoài.
+    Lỗi kết nối tới 1 RP không bao giờ làm gián đoạn luồng đăng xuất/cách ly của NAC.
+    """
+    if not username or username == "UNKNOWN":
+        return {}
+    targets = get_backchannel_logout_targets()
+    if not targets:
+        return {}
+
+    def _notify(item):
+        client_id, url = item
+        try:
+            token = create_logout_token(
+                username=username,
+                client_id=client_id,
+                email=email,
+                issuer=issuer,
+                expires_in=60,
+            )
+            resp = requests.post(
+                url,
+                data={"logout_token": token},
+                headers={"Content-Type": "application/x-www-form-urlencoded"},
+                timeout=timeout,
+            )
+            ok = 200 <= resp.status_code < 300
+            if not ok:
+                logger.warning(
+                    "[SSO BCL] RP '%s' trả HTTP %s khi thu hồi phiên cho '%s': %s",
+                    client_id,
+                    resp.status_code,
+                    username,
+                    (resp.text or "")[:160],
+                )
+            return client_id, {"ok": ok, "status_code": resp.status_code, "error": None if ok else resp.text[:160]}
+        except Exception as exc:
+            logger.warning("[SSO BCL] Không thể gửi back-channel logout tới '%s' (%s): %s", client_id, url, exc)
+            return client_id, {"ok": False, "status_code": None, "error": str(exc)}
+
+    results = {}
+    with ThreadPoolExecutor(max_workers=min(4, len(targets))) as executor:
+        for cid, res in executor.map(_notify, targets):
+            results[cid] = res
+    return results
 
 # ====================================================================
 # PKCE (PROOF KEY FOR CODE EXCHANGE - RFC 7636)
